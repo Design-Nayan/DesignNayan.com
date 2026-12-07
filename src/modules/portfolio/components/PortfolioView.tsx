@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useEffect, useRef } from "react";
+import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { 
   ArrowUpRight, 
@@ -15,15 +15,24 @@ import {
   Activity,
   Compass,
   Building2,
-  Code2
+  Code2,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
-import { projectsData } from "@/modules/projects/data/projects.data";
 import { ProjectItem } from "@/modules/projects/types/projects.types";
 import { ProjectModal } from "@/modules/projects/components/ProjectModal";
 import { InteractiveDotGrid } from "./InteractiveDotGrid";
 import { PortfolioMotionColumns } from "./PortfolioMotionColumns";
 import { cn } from "@/lib/utils";
-import { getProjectsFromDB } from "@/lib/db-service";
+import { getProjectsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
 // Batched animated metric counter hook for ultra-smooth luxury numbers with a single RAF loop
 function useAnimatedMetrics(
@@ -177,45 +186,89 @@ function matchesFuzzyToken(target: string, token: string): boolean {
   return false;
 }
 
-export function PortfolioView() {
+interface PortfolioViewProps {
+  initialProjects?: ServerHydratedList<ProjectItem>;
+}
+
+export function PortfolioView({ initialProjects }: PortfolioViewProps = {}) {
   const heroSectionRef = useRef<HTMLElement | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedProject, setSelectedProject] = useState<ProjectItem | null>(null);
   const [viewMode, setViewMode] = useState<"motion" | "grid">("motion");
 
-  const [projectsList, setProjectsList] = useState<ProjectItem[]>(projectsData);
+  const [projectsList, setProjectsList] = useState<ProjectItem[]>(() =>
+    initialProjects?.status === "ready" ? initialProjects.items : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialProjects ? initialProjects.status : "loading"
+  );
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    let isMounted = true;
-    const loadData = () => {
-      try {
-        const saved = localStorage.getItem("dn_projects");
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setProjectsList(parsed);
-          }
-        }
-      } catch {}
-    };
+    statusRef.current = status;
+  }, [status]);
 
-    loadData();
-    window.addEventListener("storage", loadData);
+  useEffect(() => {
+    if (!initialProjects) return;
+    if (initialProjects.status === "ready") {
+      setProjectsList(initialProjects.items);
+      setStatus("ready");
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+    }
+  }, [initialProjects]);
 
-    getProjectsFromDB().then((dbData) => {
-      if (isMounted && dbData !== null) {
-        setProjectsList(dbData);
-        try {
-          localStorage.setItem("dn_projects", JSON.stringify(dbData));
-        } catch {}
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadData);
-    };
+  useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
   }, []);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getProjectsFromDB()
+      .then((dbData) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbData !== null) {
+          setProjectsList(dbData);
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!initialProjects) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialProjects, fetchLatest]);
 
   // Dynamically derive stats directly from uploaded portfolio projects
   const metricTargets = useMemo(() => {
@@ -308,7 +361,7 @@ export function PortfolioView() {
             <span className="hidden sm:inline text-neutral-300">/</span>
             <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-800 text-[10.5px] font-semibold tracking-wider shadow-2xs">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              LIVE ARCHIVE &bull; {projectsData.length} COMMISSIONS
+              LIVE ARCHIVE &bull; {projectsList.length} COMMISSIONS
             </span>
           </div>
         </div>
@@ -586,8 +639,8 @@ export function PortfolioView() {
               </div>
 
               <div className="text-[11px] font-mono text-neutral-400 hidden sm:block">
-                {filteredProjects.length === projectsData.length ? (
-                  <span>All {projectsData.length} works</span>
+                {filteredProjects.length === projectsList.length ? (
+                  <span>All {projectsList.length} works</span>
                 ) : (
                   <span className="text-neutral-950 font-medium">
                     {filteredProjects.length} {filteredProjects.length === 1 ? "work" : "works"}
@@ -605,7 +658,35 @@ export function PortfolioView() {
       {/* ========================================================================= */}
       <main className="pt-4 sm:pt-6">
         
-        {filteredProjects.length === 0 ? (
+        {status === "loading" ? (
+          <div className="max-w-7xl mx-auto px-4 sm:px-8 py-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="rounded-2xl border border-neutral-200 bg-white overflow-hidden animate-pulse">
+                <div className="aspect-[4/3] bg-neutral-200/70" />
+                <div className="p-5 space-y-2.5">
+                  <div className="h-4 w-2/3 bg-neutral-200/80 rounded" />
+                  <div className="h-3 w-1/2 bg-neutral-200/60 rounded" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="py-24 text-center space-y-4 max-w-md mx-auto px-4">
+            <div className="w-12 h-12 mx-auto rounded-full bg-rose-50 flex items-center justify-center text-rose-600">
+              <AlertCircle className="w-6 h-6" />
+            </div>
+            <p className="text-base font-bold text-neutral-900">Unable to load portfolio works right now</p>
+            <p className="text-xs text-neutral-500">Please check your connection and try again.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shadow-sm"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : filteredProjects.length === 0 ? (
           <div className="py-24 text-center space-y-4 max-w-md mx-auto px-4">
             <div className="w-12 h-12 mx-auto rounded-full bg-neutral-100 flex items-center justify-center text-neutral-400">
               <Search className="w-5 h-5" />
@@ -715,9 +796,10 @@ export function PortfolioView() {
 
           <div className="flex items-center gap-3 w-full sm:w-auto shrink-0">
             <a
-              href={`https://wa.me/918472934031?text=${encodeURIComponent(
+              href={formatWhatsAppUrl(
+                whatsappRaw,
                 "Hi Design Nayan! I am looking at your portfolio and would like to discuss a project across your services."
-              )}`}
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className="flex-1 sm:flex-none py-3 px-5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-mono font-medium transition-all shadow-xs active:scale-95 text-center whitespace-nowrap"

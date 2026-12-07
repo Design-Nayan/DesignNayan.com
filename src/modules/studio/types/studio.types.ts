@@ -19,4 +19,5 @@ export interface StudioServiceDetail {
   priceGuide: string;
   turnaround: string;
   popular?: boolean;
+  displayOrder?: number;
 }

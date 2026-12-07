@@ -19,12 +19,14 @@ import {
   ActionFilterType,
   DN_ADMIN_LOGS_KEY,
   DN_ADMIN_AUTH_KEY,
-  initialAuditLogs,
   getTimeRangeBounds,
   dynamicMatch,
   buildAuditLogSearchString,
+  clearSensitiveAdminLocalStorage,
 } from "../finances-shared";
 import { serverGetFinances } from "@/lib/admin-actions";
+import { checkSessionAction } from "../actions";
+import { clearClientMemoryCache } from "@/lib/db-service";
 
 export default function AllHistoryPage() {
   // Data state (Permanent, Append-Only Ledger)
@@ -41,48 +43,118 @@ export default function AllHistoryPage() {
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Load data from localStorage + live Supabase DB
+  // Load data from live Supabase DB only AFTER server confirms authentication (`SEC-3.3-02`)
+  // Never hydrate sensitive audit logs from localStorage before server verification.
   useEffect(() => {
     let isMounted = true;
-    const loadLogs = () => {
+    let isServerAuthConfirmed = false;
+
+    const purgeAndRedirect = () => {
+      clearSensitiveAdminLocalStorage();
+      clearClientMemoryCache();
+      if (isMounted) {
+        setAuditLogs([]);
+      }
+      window.location.replace("/");
+    };
+
+    const syncLogsFromServer = () => {
+      serverGetFinances()
+        .then((financeDB) => {
+          if (!isMounted || !financeDB?.logs) return;
+          isServerAuthConfirmed = true;
+          setAuditLogs(financeDB.logs);
+          try {
+            localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(financeDB.logs));
+          } catch {}
+        })
+        .catch((err) => {
+          console.error("Error syncing audit logs from DB:", err);
+          if (String(err?.message || "").toLowerCase().includes("unauthorized")) {
+            purgeAndRedirect();
+          }
+        });
+    };
+
+    const handleStorageSync = () => {
+      // Only allow cross-tab localStorage sync after server authentication has been confirmed in this mount
+      if (!isServerAuthConfirmed) return;
       try {
         const storedLogs = localStorage.getItem(DN_ADMIN_LOGS_KEY);
         if (storedLogs) {
           const parsed = JSON.parse(storedLogs);
           if (Array.isArray(parsed)) setAuditLogs(parsed);
+        } else {
+          setAuditLogs([]);
         }
       } catch {}
     };
 
-    loadLogs();
+    const handlePageShow = async (event: PageTransitionEvent) => {
+      const navEntries =
+        typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+          ? (performance.getEntriesByType("navigation") as PerformanceNavigationTiming[])
+          : [];
+      const isBackForward =
+        event.persisted || (navEntries.length > 0 && navEntries[0].type === "back_forward");
+      if (!isBackForward) return;
 
-    serverGetFinances()
-      .then((financeDB) => {
-        if (!isMounted || !financeDB?.logs) return;
-        setAuditLogs(financeDB.logs);
-        try {
-          localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(financeDB.logs));
-        } catch {}
-      })
-      .catch((err) => console.error("Error syncing audit logs from DB:", err));
+      isServerAuthConfirmed = false;
+      setAuditLogs([]);
+      try {
+        const session = await checkSessionAction();
+        if (!isMounted) return;
+        if (!session.authenticated) {
+          purgeAndRedirect();
+          return;
+        }
+        syncLogsFromServer();
+      } catch {
+        if (isMounted) purgeAndRedirect();
+      }
+    };
 
-    window.addEventListener("storage", loadLogs);
+    const handleVisibilityChange = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const session = await checkSessionAction();
+        if (!isMounted) return;
+        if (!session.authenticated) {
+          purgeAndRedirect();
+        }
+      } catch {
+        if (isMounted) purgeAndRedirect();
+      }
+    };
+
+    syncLogsFromServer();
+
+    window.addEventListener("storage", handleStorageSync);
+    window.addEventListener("pageshow", handlePageShow);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       isMounted = false;
-      window.removeEventListener("storage", loadLogs);
+      window.removeEventListener("storage", handleStorageSync);
+      window.removeEventListener("pageshow", handlePageShow);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 
-  // Safe parse of log dates
-  const parseLogDate = (log: IncomeAuditLog): Date => {
+  // Safe parse of log dates (`FIN-11`: never classify unparseable historical dates as today)
+  const parseLogDate = (log: IncomeAuditLog): Date | null => {
     if (log.isoDate) {
-      return new Date(log.isoDate);
+      const isoParsed = new Date(log.isoDate);
+      if (!isNaN(isoParsed.getTime())) {
+        return isoParsed;
+      }
     }
-    const parsed = new Date(log.timestamp);
-    if (!isNaN(parsed.getTime())) {
-      return parsed;
+    if (log.timestamp) {
+      const tsParsed = new Date(log.timestamp);
+      if (!isNaN(tsParsed.getTime())) {
+        return tsParsed;
+      }
     }
-    return new Date();
+    return null;
   };
 
   // Filtered Audit Logs
@@ -95,11 +167,11 @@ export default function AllHistoryPage() {
   } = useMemo(() => {
     const { rangeStart, rangeEnd, timeLabel } = getTimeRangeBounds(timeFilter);
 
-    // 1. Time filter
+    // 1. Time filter (preserve legacy records with missing/invalid dates under All Time only)
     const inTime = auditLogs.filter((log) => {
       if (timeFilter === "all_time") return true;
       const logDate = parseLogDate(log);
-      return logDate >= rangeStart && logDate <= rangeEnd;
+      return logDate !== null && logDate >= rangeStart && logDate <= rangeEnd;
     });
 
     // 2. Action filter
@@ -114,11 +186,12 @@ export default function AllHistoryPage() {
       return dynamicMatch(searchQuery, targetContent);
     });
 
+    // FIN-10: Compute summary counts from the exact same filtered dataset (`matches`)
     return {
       filteredLogs: matches,
-      countAdded: inTime.filter((l) => l.action === "ADDED").length,
-      countEdited: inTime.filter((l) => l.action === "EDITED").length,
-      countDeleted: inTime.filter((l) => l.action === "DELETED").length,
+      countAdded: matches.filter((l) => l.action === "ADDED").length,
+      countEdited: matches.filter((l) => l.action === "EDITED").length,
+      countDeleted: matches.filter((l) => l.action === "DELETED").length,
       activeTimeLabel: timeLabel,
     };
   }, [auditLogs, timeFilter, actionFilter, searchQuery]);

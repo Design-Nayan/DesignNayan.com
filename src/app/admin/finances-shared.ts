@@ -28,6 +28,39 @@ export const DN_ADMIN_INCOME_KEY = "dn_admin_income";
 export const DN_ADMIN_LOGS_KEY = "dn_admin_income_logs";
 export const DN_ADMIN_AUTH_KEY = "dn_admin_auth";
 
+/**
+ * Sensitive admin localStorage keys containing financial records, audit history,
+ * customer PII inquiries, or authentication/session artifacts (SEC-06).
+ * Harmless UI preferences (`dn_admin_theme`, `dn_admin_session_timeout`,
+ * `dn_admin_sound_alert`, `dn_admin_push_alerts`) and public CMS caches are excluded.
+ */
+export const SENSITIVE_ADMIN_STORAGE_KEYS = [
+  DN_ADMIN_INCOME_KEY,
+  DN_ADMIN_LOGS_KEY,
+  "dn_inquiries",
+  DN_ADMIN_AUTH_KEY,
+  "dn_admin_passcode",
+  "dn_admin_2fa_enabled",
+  "dn_admin_2fa_secret",
+  "dn_admin_backup_codes",
+] as const;
+
+/**
+ * Purge all sensitive admin data from browser localStorage on logout,
+ * authentication failure, or session expiration (SEC-06).
+ */
+export function clearSensitiveAdminLocalStorage(storage?: Pick<Storage, "removeItem">): void {
+  const targetStorage =
+    storage || (typeof window !== "undefined" ? window.localStorage : undefined);
+  if (!targetStorage) return;
+
+  for (const key of SENSITIVE_ADMIN_STORAGE_KEYS) {
+    try {
+      targetStorage.removeItem(key);
+    } catch {}
+  }
+}
+
 export const INCOME_CATEGORIES = [
   "Web & Digital Development",
   "Design & Architecture",
@@ -37,6 +70,38 @@ export const INCOME_CATEGORIES = [
   "Stay & Property",
   "Other Services",
 ];
+
+export interface PaymentMethodOption {
+  value: string;
+  label: string;
+}
+
+export const PAYMENT_METHOD_OPTIONS: readonly PaymentMethodOption[] = [
+  { value: "Bank Transfer", label: "Bank Transfer (NEFT / RTGS)" },
+  { value: "UPI / QR", label: "UPI / QR (GPay, PhonePe, Paytm)" },
+  { value: "UPI / IMPS", label: "UPI / IMPS" },
+  { value: "Cheque", label: "Cheque" },
+  { value: "Cash", label: "Cash" },
+  { value: "Card", label: "Card" },
+  { value: "Other", label: "Other" },
+];
+
+/**
+ * Return unified payment method options while preserving any legacy/custom value
+ * on an existing record so editing never silently resets it (`FIN-08`).
+ */
+export function getPaymentMethodOptionsForRecord(
+  currentMethod?: string | null
+): PaymentMethodOption[] {
+  const trimmed = typeof currentMethod === "string" ? currentMethod.trim() : "";
+  if (
+    !trimmed ||
+    PAYMENT_METHOD_OPTIONS.some((opt) => opt.value === trimmed)
+  ) {
+    return [...PAYMENT_METHOD_OPTIONS];
+  }
+  return [{ value: trimmed, label: trimmed }, ...PAYMENT_METHOD_OPTIONS];
+}
 
 export type TimeFilterType = "this_month" | "3_months" | "6_months" | "this_year" | "all_time";
 export type PaymentStatusFilter = "ALL" | "PAID" | "PENDING_ONLY";
@@ -109,6 +174,78 @@ export const getTimeRangeBounds = (timeFilter: TimeFilterType) => {
 
   return { rangeStart, rangeEnd, timeLabel };
 };
+
+export interface FinancialFilterParams {
+  timeFilter: TimeFilterType;
+  categoryFilter: string;
+  paymentFilter: PaymentStatusFilter;
+  searchQuery: string;
+}
+
+export interface FilteredFinancialSummary {
+  filteredTransactions: IncomeRecord[];
+  totalReceived: number;
+  totalPending: number;
+  totalContractValue: number;
+  activeTimeLabel: string;
+}
+
+/**
+ * Shared cross-page financial filtering & KPI computation (`FIN-05`).
+ * Guarantees identical timeframe, category, payment-status, search, and KPI totals
+ * between `/admin` (Finance tab) and `/admin/transactions`.
+ */
+export function filterFinancialRecords(
+  records: IncomeRecord[],
+  params: FinancialFilterParams
+): FilteredFinancialSummary {
+  const { timeFilter, categoryFilter, paymentFilter, searchQuery } = params;
+  const { rangeStart, rangeEnd, timeLabel } = getTimeRangeBounds(timeFilter);
+  const hasSearchQuery = searchQuery.trim().length > 0;
+
+  const matches = records.filter((item) => {
+    const inCat = categoryFilter === "ALL" || item.category === categoryFilter;
+    if (!inCat) return false;
+
+    let inPayment = true;
+    if (paymentFilter === "PAID") {
+      inPayment = item.paymentStatus === "PAID" || (item.pendingAmount ?? 0) === 0;
+    } else if (paymentFilter === "PENDING_ONLY") {
+      inPayment =
+        (item.pendingAmount ?? 0) > 0 ||
+        item.paymentStatus === "PARTIAL" ||
+        item.paymentStatus === "PENDING";
+    }
+    if (!inPayment) return false;
+
+    if (timeFilter !== "all_time") {
+      const itemDate = parseDateYMD(item.date);
+      if (itemDate < rangeStart || itemDate > rangeEnd) {
+        return false;
+      }
+    }
+
+    if (hasSearchQuery) {
+      const targetContent = buildTransactionSearchString(item);
+      if (!dynamicMatch(searchQuery, targetContent)) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  return {
+    filteredTransactions: matches,
+    totalReceived: matches.reduce((sum, item) => sum + item.amount, 0),
+    totalPending: matches.reduce((sum, item) => sum + (item.pendingAmount ?? 0), 0),
+    totalContractValue: matches.reduce(
+      (sum, item) => sum + (item.totalAmount ?? item.amount),
+      0
+    ),
+    activeTimeLabel: hasSearchQuery ? `${timeLabel} • Search` : timeLabel,
+  };
+}
 
 /**
  * Fast Levenshtein distance calculation

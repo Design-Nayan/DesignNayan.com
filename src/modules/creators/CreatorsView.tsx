@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
-import { CREATORS_DATA } from "./data";
+import { AlertCircle, RefreshCw } from "lucide-react";
 import { Creator } from "./creators.types";
 
 if (typeof window !== "undefined") {
@@ -22,47 +22,93 @@ import { CampaignRosterBar } from "./components/CampaignRosterBar";
 import { CampaignBookingModal } from "./components/CampaignBookingModal";
 import { CreatorRegistrationModal } from "./components/CreatorRegistrationModal";
 
-import { getCreatorsFromDB } from "@/lib/db-service";
+import { getCreatorsFromDB, normalizeCreatorsList, clearClientMemoryCache } from "@/lib/db-service";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
-export function CreatorsView() {
+interface CreatorsViewProps {
+  initialCreators?: ServerHydratedList<Creator>;
+  initialTopCreatorIds?: string[] | null;
+}
+
+export function CreatorsView({ initialCreators, initialTopCreatorIds }: CreatorsViewProps = {}) {
   const [selectedCreatorIds, setSelectedCreatorIds] = useState<string[]>([]);
   const [quickViewCreator, setQuickViewCreator] = useState<Creator | null>(null);
   const [isBookingOpen, setIsBookingOpen] = useState(false);
   const [isRegisterOpen, setIsRegisterOpen] = useState(false);
-  const [allCreators, setAllCreators] = useState<Creator[]>(CREATORS_DATA);
+  const [allCreators, setAllCreators] = useState<Creator[]>(() =>
+    initialCreators?.status === "ready" ? normalizeCreatorsList(initialCreators.items) : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialCreators ? initialCreators.status : "loading"
+  );
   const lenisRef = React.useRef<Lenis | null>(null);
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    let isMounted = true;
-    const loadCreators = () => {
-      const saved = localStorage.getItem("dn_creators");
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setAllCreators([...parsed]);
-          }
-        } catch {}
-      }
-    };
+    statusRef.current = status;
+  }, [status]);
 
-    loadCreators();
-    window.addEventListener("storage", loadCreators);
+  useEffect(() => {
+    if (!initialCreators) return;
+    if (initialCreators.status === "ready") {
+      setAllCreators(normalizeCreatorsList(initialCreators.items));
+      setStatus("ready");
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+    }
+  }, [initialCreators]);
 
-    getCreatorsFromDB().then((dbData) => {
-      if (isMounted && dbData !== null) {
-        setAllCreators(dbData);
-        try {
-          localStorage.setItem("dn_creators", JSON.stringify(dbData));
-        } catch {}
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadCreators);
-    };
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getCreatorsFromDB()
+      .then((dbData) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbData !== null) {
+          setAllCreators(normalizeCreatorsList(dbData));
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      });
   }, []);
+
+  useEffect(() => {
+    if (!initialCreators) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialCreators, fetchLatest]);
 
   useEffect(() => {
     // Initialize Lenis smooth scrolling instance
@@ -152,14 +198,38 @@ export function CreatorsView() {
     <div className="min-h-screen bg-[#fbfbfa] text-neutral-900 selection:bg-red-600 selection:text-white">
       {/* 1. Hero Section (Moody Obsidian & Crimson Inspired by Reference) */}
       <CreatorsHero
+        activeCreatorsCount={allCreators.length}
         onExploreClick={scrollToDirectory}
         onBookClick={() => setIsBookingOpen(true)}
         onRegisterClick={() => setIsRegisterOpen(true)}
       />
 
       {/* 2. Editorial Statement + 3-Portrait Row (Inspired by Reference Section 2) */}
+      {status === "error" && (
+        <div className="max-w-3xl mx-auto px-4 sm:px-6 pt-8">
+          <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-3 text-center sm:text-left">
+              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+              <div>
+                <p className="text-sm font-bold text-neutral-950">Unable to load the live creator roster right now.</p>
+                <p className="text-xs text-neutral-600">Please check your connection and try again.</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       <StatementEditorial
         creators={allCreators}
+        initialTopCreatorIds={initialTopCreatorIds}
         onSelectCreator={(creator) => setQuickViewCreator(creator)}
       />
 

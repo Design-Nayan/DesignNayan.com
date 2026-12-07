@@ -1,50 +1,95 @@
 "use client";
 
-import React, { useRef, useState, useEffect } from "react";
+import React, { useRef, useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
-import { projectsData } from "../data/projects.data";
+import { ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Sparkles, AlertCircle, RefreshCw } from "lucide-react";
 import { ProjectItem } from "../types/projects.types";
 import { ProjectModal } from "./ProjectModal";
 import { cn } from "@/lib/utils";
-import { getProjectsFromDB } from "@/lib/db-service";
+import { getProjectsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
-export function RecentWorkCarousel() {
+interface RecentWorkCarouselProps {
+  initialProjects?: ServerHydratedList<ProjectItem>;
+}
+
+export function RecentWorkCarousel({ initialProjects }: RecentWorkCarouselProps = {}) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [projectsList, setProjectsList] = useState<ProjectItem[]>(projectsData);
+  const [projectsList, setProjectsList] = useState<ProjectItem[]>(() =>
+    initialProjects?.status === "ready" ? initialProjects.items : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialProjects ? initialProjects.status : "loading"
+  );
   const [activeIndex, setActiveIndex] = useState(0);
   const [activeModalProject, setActiveModalProject] = useState<ProjectItem | null>(null);
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    let isMounted = true;
-    const loadData = () => {
-      try {
-        const saved = localStorage.getItem("dn_projects");
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setProjectsList(parsed);
-          }
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialProjects) return;
+    if (initialProjects.status === "ready") {
+      setProjectsList(initialProjects.items);
+      setStatus("ready");
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+    }
+  }, [initialProjects]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getProjectsFromDB()
+      .then((dbProjects) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbProjects !== null) {
+          setProjectsList(dbProjects);
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
         }
-      } catch {}
-    };
-
-    loadData();
-    getProjectsFromDB().then((dbProjects) => {
-      if (isMounted && dbProjects) {
-        setProjectsList(dbProjects);
-        try {
-          localStorage.setItem("dn_projects", JSON.stringify(dbProjects));
-        } catch {}
-      }
-    });
-
-    window.addEventListener("storage", loadData);
-    return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadData);
-    };
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      });
   }, []);
+
+  useEffect(() => {
+    if (!initialProjects) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialProjects, fetchLatest]);
 
   // Ensure carousel always starts at the first card on load or when new projects are added
   useEffect(() => {
@@ -119,6 +164,40 @@ export function RecentWorkCarousel() {
         </div>
 
         {/* Project Cards Horizontal Scroll */}
+        {status === "loading" ? (
+          <div className="flex gap-4 sm:gap-5 lg:gap-6 overflow-hidden pb-3 sm:pb-4">
+            {[0, 1, 2].map((idx) => (
+              <div
+                key={idx}
+                className="shrink-0 w-[240px] sm:w-[290px] md:w-[320px] lg:w-[350px] rounded-xl sm:rounded-2xl border border-neutral-200/80 bg-neutral-50 overflow-hidden animate-pulse"
+              >
+                <div className="aspect-[4/3] bg-neutral-200/70" />
+                <div className="p-4 space-y-2.5">
+                  <div className="h-4 w-2/3 bg-neutral-200/80 rounded" />
+                  <div className="h-3 w-1/2 bg-neutral-200/60 rounded" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="rounded-2xl border border-neutral-200 bg-neutral-50 p-8 text-center space-y-3">
+            <AlertCircle className="w-6 h-6 text-rose-600 mx-auto" />
+            <p className="text-sm font-semibold text-neutral-900">Unable to load featured projects right now.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : projectsList.length === 0 ? (
+          <div className="rounded-2xl border border-neutral-200 bg-neutral-50 p-8 text-center space-y-2">
+            <p className="text-sm font-semibold text-neutral-900">No featured projects published yet.</p>
+            <p className="text-xs text-neutral-500">New portfolio commissions will appear here once published.</p>
+          </div>
+        ) : (
         <div
           ref={scrollRef}
           onScroll={handleScroll}
@@ -191,8 +270,10 @@ export function RecentWorkCarousel() {
             </span>
           </Link>
         </div>
+        )}
 
         {/* Mobile Swipe Indicator Dots */}
+        {status === "ready" && projectsList.length > 0 && (
         <div className="flex md:hidden items-center justify-center gap-1.5 pt-3 sm:pt-4">
           {[...projectsList, { id: "view-more" }].map((_, idx) => (
             <button
@@ -211,6 +292,7 @@ export function RecentWorkCarousel() {
             />
           ))}
         </div>
+        )}
 
       </div>
 

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useRef, useCallback, useEffect } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { 
@@ -13,13 +13,28 @@ import {
   Maximize2, 
   CheckCircle2, 
   MessageSquare, 
-  X
+  X,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
-import { rentalPropertiesNearYou, stayLocations, RentalProperty } from "../data/stay.data";
+import { RentalProperty } from "../data/stay.data";
 import { cn } from "@/lib/utils";
-import { getStayRentalsFromDB } from "@/lib/db-service";
+import { getStayRentalsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import { FullScreenImageViewer } from "@/components/common/FullScreenImageViewer";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
-export function RentalsCatalogView() {
+interface RentalsCatalogViewProps {
+  initialRentals?: ServerHydratedList<RentalProperty>;
+}
+
+export function RentalsCatalogView({ initialRentals }: RentalsCatalogViewProps = {}) {
   const searchParams = useSearchParams();
   const initialPropertyId = searchParams.get("property");
 
@@ -27,11 +42,15 @@ export function RentalsCatalogView() {
   const [selectedLocation, setSelectedLocation] = useState("All Locations");
   const [selectedType, setSelectedType] = useState("ALL");
   const [selectedFurnishing, setSelectedFurnishing] = useState("ALL");
-  const [selectedProperty, setSelectedProperty] = useState<RentalProperty | null>(
-    initialPropertyId 
-      ? rentalPropertiesNearYou.find((p) => p.id === initialPropertyId) || null 
-      : null
-  );
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+
+  React.useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
+  }, []);
+  const [selectedProperty, setSelectedProperty] = useState<RentalProperty | null>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [isRentalsLoaded, setIsRentalsLoaded] = useState(false);
+  const dismissedPropertyParamRef = React.useRef<string | null>(null);
 
   // Close on Escape key and prevent background scroll while open
   React.useEffect(() => {
@@ -39,6 +58,9 @@ export function RentalsCatalogView() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (initialPropertyId) {
+          dismissedPropertyParamRef.current = initialPropertyId;
+        }
         setSelectedProperty(null);
       }
     };
@@ -51,39 +73,138 @@ export function RentalsCatalogView() {
       window.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = originalOverflow;
     };
-  }, [selectedProperty]);
+  }, [selectedProperty, initialPropertyId]);
 
-  const [rentalsList, setRentalsList] = useState<RentalProperty[]>(rentalPropertiesNearYou);
+  const [rentalsList, setRentalsList] = useState<RentalProperty[]>(() =>
+    initialRentals?.status === "ready" ? initialRentals.items : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialRentals ? initialRentals.status : "loading"
+  );
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
-  React.useEffect(() => {
-    let isMounted = true;
-    const loadFromStorage = () => {
-      try {
-        const saved = localStorage.getItem("dn_stay_rentals");
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) setRentalsList(parsed);
+  useEffect(() => {
+    statusRef.current = status;
+    if (status !== "loading") setIsRentalsLoaded(true);
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialRentals) return;
+    if (initialRentals.status === "ready") {
+      setRentalsList(initialRentals.items);
+      setStatus("ready");
+      setIsRentalsLoaded(true);
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+      setIsRentalsLoaded(true);
+    }
+  }, [initialRentals]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getStayRentalsFromDB()
+      .then((dbRentals) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbRentals !== null) {
+          setRentalsList(dbRentals);
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
         }
-      } catch {}
-    };
-
-    loadFromStorage();
-    window.addEventListener("storage", loadFromStorage);
-
-    getStayRentalsFromDB().then((dbRentals) => {
-      if (isMounted && dbRentals !== null) {
-        setRentalsList(dbRentals);
-        try { localStorage.setItem("dn_stay_rentals", JSON.stringify(dbRentals)); } catch {}
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadFromStorage);
-    };
+        setIsRentalsLoaded(true);
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+        setIsRentalsLoaded(true);
+      });
   }, []);
 
-  const propertyTypes = ["ALL", "3 BHK Apartment", "2 BHK Builder Floor", "4 BHK Luxury Villa", "Duplex Penthouse"];
+  React.useEffect(() => {
+    if (!initialRentals) {
+      fetchLatest({ background: false });
+    } else {
+      setIsRentalsLoaded(true);
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialRentals, fetchLatest]);
+
+  React.useEffect(() => {
+    if (dismissedPropertyParamRef.current && dismissedPropertyParamRef.current !== initialPropertyId) {
+      dismissedPropertyParamRef.current = null;
+    }
+
+    if (!isRentalsLoaded) return;
+
+    if (!initialPropertyId) {
+      return;
+    }
+
+    if (dismissedPropertyParamRef.current === initialPropertyId) {
+      return;
+    }
+
+    const matchedRental =
+      rentalsList.find((p) => p.id === initialPropertyId || p.slug === initialPropertyId) || null;
+    setSelectedProperty(matchedRental);
+  }, [initialPropertyId, rentalsList, isRentalsLoaded]);
+
+  const availableLocations = React.useMemo(() => {
+    const cities = Array.from(
+      new Set(
+        rentalsList
+          .map((r) => (r.city || "").trim())
+          .filter(Boolean)
+      )
+    );
+    return ["All Locations", ...cities];
+  }, [rentalsList]);
+
+  const propertyTypes = React.useMemo(() => {
+    const types = Array.from(
+      new Set(
+        rentalsList
+          .map((r) => (r.propertyType || "").trim())
+          .filter(Boolean)
+      )
+    );
+    return ["ALL", ...types];
+  }, [rentalsList]);
+
+  React.useEffect(() => {
+    if (selectedLocation !== "All Locations" && !availableLocations.includes(selectedLocation)) {
+      setSelectedLocation("All Locations");
+    }
+  }, [availableLocations, selectedLocation]);
+
+  React.useEffect(() => {
+    if (selectedType !== "ALL" && !propertyTypes.includes(selectedType)) {
+      setSelectedType("ALL");
+    }
+  }, [propertyTypes, selectedType]);
+
   const furnishingTypes = ["ALL", "Fully Furnished", "Semi-Furnished", "Unfurnished"];
 
   const filteredRentals = rentalsList.filter((rental) => {
@@ -161,7 +282,7 @@ export function RentalsCatalogView() {
                 onChange={(e) => setSelectedLocation(e.target.value)}
                 className="w-full bg-transparent text-xs sm:text-sm font-semibold text-neutral-800 focus:outline-none cursor-pointer"
               >
-                {stayLocations.map((loc) => (
+                {availableLocations.map((loc) => (
                   <option key={loc} value={loc} className="text-neutral-900">
                     {loc}
                   </option>
@@ -229,8 +350,68 @@ export function RentalsCatalogView() {
 
       {/* 2. Rentals Catalog Grid */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 -mt-6">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
-          {filteredRentals.map((rental) => (
+        {status === "loading" ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="rounded-3xl bg-white border border-neutral-200/90 overflow-hidden shadow-lg animate-pulse">
+                <div className="aspect-[16/11] bg-neutral-200/70" />
+                <div className="p-6 space-y-3">
+                  <div className="h-4 w-2/3 bg-neutral-200/80 rounded" />
+                  <div className="h-3 w-full bg-neutral-200/60 rounded" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="text-center py-16 sm:py-20 px-4 bg-white rounded-3xl border border-neutral-200/90 shadow-lg space-y-4">
+            <AlertCircle className="w-8 h-8 text-rose-600 mx-auto" />
+            <h3 className="text-base sm:text-lg font-bold text-neutral-950">Unable to load rental properties right now</h3>
+            <p className="text-xs sm:text-sm text-neutral-500 max-w-md mx-auto">Please check your connection and try again.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shadow-sm"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : isRentalsLoaded && filteredRentals.length === 0 ? (
+          <div className="text-center py-16 sm:py-20 px-4 bg-white rounded-3xl border border-neutral-200/90 shadow-lg space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-neutral-100 text-neutral-500 flex items-center justify-center mx-auto">
+              <Search className="w-5 h-5" />
+            </div>
+            <h3 className="text-base sm:text-lg font-bold text-neutral-950">
+              {rentalsList.length === 0
+                ? "No rental properties are currently listed"
+                : "No matching rental properties found"}
+            </h3>
+            <p className="text-xs sm:text-sm text-neutral-500 max-w-md mx-auto">
+              {rentalsList.length === 0
+                ? "New verified rental properties will appear here once published."
+                : "Try adjusting your search keywords, location, furnishing, or property type filters."}
+            </p>
+            {(searchQuery ||
+              selectedLocation !== "All Locations" ||
+              selectedType !== "ALL" ||
+              selectedFurnishing !== "ALL") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSelectedLocation("All Locations");
+                  setSelectedType("ALL");
+                  setSelectedFurnishing("ALL");
+                }}
+                className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider transition-all active:scale-95 cursor-pointer shadow-sm"
+              >
+                Reset All Filters
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
+            {filteredRentals.map((rental) => (
             <div
               key={rental.id}
               onClick={() => setSelectedProperty(rental)}
@@ -328,13 +509,19 @@ export function RentalsCatalogView() {
               </div>
             </div>
           ))}
-        </div>
+          </div>
+        )}
       </section>
 
       {/* 3. Rental Details Modal */}
       {selectedProperty && (
         <div 
-          onClick={() => setSelectedProperty(null)}
+          onClick={() => {
+            if (initialPropertyId) {
+              dismissedPropertyParamRef.current = initialPropertyId;
+            }
+            setSelectedProperty(null);
+          }}
           data-lenis-prevent="true"
           className="fixed inset-0 z-[200] bg-neutral-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 overflow-y-auto animate-in fade-in duration-200"
         >
@@ -352,7 +539,12 @@ export function RentalsCatalogView() {
               </div>
 
               <button
-                onClick={() => setSelectedProperty(null)}
+                onClick={() => {
+                  if (initialPropertyId) {
+                    dismissedPropertyParamRef.current = initialPropertyId;
+                  }
+                  setSelectedProperty(null);
+                }}
                 className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-neutral-100 hover:bg-neutral-200 active:scale-95 text-neutral-700 hover:text-neutral-950 flex items-center justify-center transition-all cursor-pointer border border-neutral-200 shadow-2xs"
                 aria-label="Close"
                 title="Close (Esc)"
@@ -367,18 +559,34 @@ export function RentalsCatalogView() {
               onTouchMove={(e) => e.stopPropagation()}
               className="overflow-y-auto overscroll-contain flex-1 min-h-0 p-4 sm:p-6 space-y-4"
             >
-              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden">
-                <img
-                  src={selectedProperty.image}
-                  alt={selectedProperty.title}
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute top-3 left-3 sm:top-4 sm:left-4">
+              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden group">
+                <button
+                  type="button"
+                  onClick={() => setViewerOpen(true)}
+                  aria-label={`View ${selectedProperty.title} full screen`}
+                  className="block w-full h-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                >
+                  <img
+                    src={selectedProperty.image}
+                    alt={selectedProperty.title}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <div className="absolute top-3 left-3 sm:top-4 sm:left-4 pointer-events-none">
                   <span className="px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-md bg-rose-600 text-[9px] sm:text-xs font-bold tracking-wider text-white uppercase font-mono shadow-sm">
                     {selectedProperty.propertyType}
                   </span>
                 </div>
-                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white">
+                <button
+                  type="button"
+                  onClick={() => setViewerOpen(true)}
+                  aria-label={`Expand ${selectedProperty.title} photo`}
+                  title="View full screen"
+                  className="absolute top-3 right-3 sm:top-4 sm:right-4 z-10 w-8 h-8 rounded-full bg-neutral-950/75 hover:bg-neutral-950 text-white backdrop-blur-md flex items-center justify-center border border-white/20 shadow-md cursor-pointer transition-colors"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white pointer-events-none">
                   <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-[10px] sm:text-xs text-white font-medium mb-1.5 shadow-2xs">
                     <MapPin className="w-3 h-3 text-white shrink-0" />
                     <span>{selectedProperty.locality}</span>
@@ -430,9 +638,10 @@ export function RentalsCatalogView() {
 
             <div className="p-3 sm:p-4 border-t border-neutral-200/80 bg-neutral-50 flex flex-row items-center gap-2 sm:gap-3 shrink-0">
               <a
-                href={`https://wa.me/918472934031?text=${encodeURIComponent(
+                href={formatWhatsAppUrl(
+                  whatsappRaw,
                   `Hi Design Nayan Stay! I am interested in visiting *${selectedProperty.title}* in ${selectedProperty.locality} (Rent: ₹${selectedProperty.monthlyRent.toLocaleString()}/mo). Please share available visiting slots.`
-                )}`}
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex-1 py-2.5 sm:py-3 px-2 sm:px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all text-center whitespace-nowrap"
@@ -453,6 +662,14 @@ export function RentalsCatalogView() {
           </div>
         </div>
       )}
+
+      <FullScreenImageViewer
+        isOpen={viewerOpen && Boolean(selectedProperty)}
+        onClose={() => setViewerOpen(false)}
+        src={selectedProperty?.image}
+        alt={selectedProperty?.title || "Rental preview"}
+        caption={selectedProperty ? `${selectedProperty.title} • ${selectedProperty.locality}` : undefined}
+      />
 
     </div>
   );

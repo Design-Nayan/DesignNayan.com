@@ -2,20 +2,45 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { jwtVerify } from "jose";
 
-const JWT_SECRET = process.env.JWT_SECRET || "dn_jwt_secure_key_a89f31b8c2e90e447b931dc912f73e5a7b68c9d0e1f2";
-const SECRET_KEY = new TextEncoder().encode(JWT_SECRET);
 const COOKIE_NAME = "dn_admin_token";
+const MIN_JWT_SECRET_LENGTH = 32;
+
+function getJwtSecretKey(): Uint8Array | null {
+  const secret = process.env.JWT_SECRET;
+  if (typeof secret !== "string" || secret.trim().length < MIN_JWT_SECRET_LENGTH) {
+    return null;
+  }
+  return new TextEncoder().encode(secret);
+}
+
+/**
+ * Apply strict private, non-cacheable headers to all admin and authentication gateway responses (SEC-06).
+ */
+function applyNoStoreHeaders(response: NextResponse): NextResponse {
+  response.headers.set("Cache-Control", "private, no-store, no-cache, must-revalidate");
+  response.headers.set("Pragma", "no-cache");
+  response.headers.set("Expires", "0");
+  return response;
+}
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   const token = request.cookies.get(COOKIE_NAME)?.value;
+  const secretKey = getJwtSecretKey();
   let isValid = false;
 
-  if (token) {
+  if (token && secretKey) {
     try {
-      const { payload } = await jwtVerify(token, SECRET_KEY);
-      if (payload.role === "admin") {
+      const { payload } = await jwtVerify(token, secretKey, {
+        algorithms: ["HS256"],
+      });
+      // SEC-04: Require both role === "admin" and a non-empty credential version claim (`ver`)
+      if (
+        payload.role === "admin" &&
+        typeof payload.ver === "string" &&
+        payload.ver.length > 0
+      ) {
         isValid = true;
       }
     } catch {
@@ -27,21 +52,21 @@ export async function middleware(request: NextRequest) {
   if (pathname === "/kla-dorja-khul") {
     if (isValid) {
       // Already authenticated -> go directly to dashboard
-      return NextResponse.redirect(new URL("/admin", request.url));
+      return applyNoStoreHeaders(NextResponse.redirect(new URL("/admin", request.url)));
     }
     // Allow unauthenticated owner to see the secret login portal
-    return NextResponse.next();
+    return applyNoStoreHeaders(NextResponse.next());
   }
 
   // 2. Protected /admin routes
   if (pathname.startsWith("/admin")) {
     if (isValid) {
-      // Authenticated admin can view the admin console
-      return NextResponse.next();
+      // Authenticated at Edge; Server-side AdminLayout also verifies live DB credential version (0ms revocation delay)
+      return applyNoStoreHeaders(NextResponse.next());
     }
 
     // Unauthenticated visitor trying to probe /admin -> return 404 Not Found!
-    return NextResponse.rewrite(new URL("/_not-found", request.url));
+    return applyNoStoreHeaders(NextResponse.rewrite(new URL("/_not-found", request.url)));
   }
 
   return NextResponse.next();

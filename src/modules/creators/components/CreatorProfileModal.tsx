@@ -24,8 +24,10 @@ import {
   Tag,
   MapPin,
   CheckCircle2,
+  Maximize2,
 } from "lucide-react";
 import { Creator } from "../creators.types";
+import { FullScreenImageViewer } from "@/components/common/FullScreenImageViewer";
 
 interface CreatorProfileModalProps {
   creator: Creator | null;
@@ -37,6 +39,35 @@ interface CreatorProfileModalProps {
 
 type ModalTab = "overview" | "audience" | "packages" | "cases";
 
+function getDirectVideoSource(url?: string | null): string | null {
+  if (!url || typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:video/")) return trimmed;
+  if ((/^https?:\/\//i.test(trimmed) || trimmed.startsWith("/")) && /\.(mp4|webm|mov|ogg|m4v)($|\?)/i.test(lower)) {
+    return trimmed;
+  }
+  return null;
+}
+
+function getEmbedVideoSource(url?: string | null): string | null {
+  if (!url || typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  const ytMatch = trimmed.match(
+    /(?:youtu\.be\/|youtube\.com\/(?:embed\/|v\/|watch\?v=|watch\?.+&v=|shorts\/))([\w-]{11})/
+  );
+  if (ytMatch) {
+    return `https://www.youtube-nocookie.com/embed/${ytMatch[1]}?autoplay=1&mute=0&rel=0`;
+  }
+  const vimeoMatch = trimmed.match(/vimeo\.com\/(?:video\/)?(\d+)/);
+  if (vimeoMatch) {
+    return `https://player.vimeo.com/video/${vimeoMatch[1]}?autoplay=1`;
+  }
+  return null;
+}
+
 export function CreatorProfileModal({
   creator,
   isSelected,
@@ -46,6 +77,7 @@ export function CreatorProfileModal({
 }: CreatorProfileModalProps) {
   const [activeTab, setActiveTab] = useState<ModalTab>("overview");
   const [isPlayingDemo, setIsPlayingDemo] = useState(false);
+  const [viewerOpen, setViewerOpen] = useState(false);
 
   // Close on Escape key and prevent background scroll while open
   useEffect(() => {
@@ -76,6 +108,14 @@ export function CreatorProfileModal({
   }, [creator?.id]);
 
   if (!creator) return null;
+
+  const directVideoUrl =
+    getDirectVideoSource(creator.videoPreviewUrl) || getDirectVideoSource(creator.featuredImage);
+  const embedVideoUrl =
+    !directVideoUrl
+      ? getEmbedVideoSource(creator.videoPreviewUrl) || getEmbedVideoSource(creator.featuredImage)
+      : null;
+  const hasPlayableVideo = Boolean(directVideoUrl || embedVideoUrl);
 
   return (
     <div
@@ -132,14 +172,24 @@ export function CreatorProfileModal({
             <div className="md:col-span-4 space-y-4">
               {/* Media Card with Showreel Toggle */}
               <div className="relative aspect-[4/5] rounded-2xl overflow-hidden bg-neutral-950 group shadow-md border border-neutral-200">
-                {isPlayingDemo && (creator.videoPreviewUrl || (creator.featuredImage && (creator.featuredImage.startsWith("data:video/") || /\.(mp4|webm|mov|ogg)($|\?)/i.test(creator.featuredImage)))) ? (
-                  <video
-                    src={creator.videoPreviewUrl || creator.featuredImage}
-                    controls
-                    autoPlay
-                    playsInline
-                    className="w-full h-full object-cover"
-                  />
+                {isPlayingDemo && hasPlayableVideo ? (
+                  directVideoUrl ? (
+                    <video
+                      src={directVideoUrl}
+                      controls
+                      autoPlay
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <iframe
+                      src={embedVideoUrl!}
+                      title={`${creator.name} Verified Reel`}
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                      className="w-full h-full border-0"
+                    />
+                  )
                 ) : (
                   <>
                     <Image
@@ -147,38 +197,67 @@ export function CreatorProfileModal({
                       alt={creator.name}
                       fill
                       unoptimized
-                      className="object-cover object-top filter contrast-[1.05] transition-transform duration-500 group-hover:scale-102"
+                      onClick={() => {
+                        if (!hasPlayableVideo) setViewerOpen(true);
+                      }}
+                      className={`object-cover object-top filter contrast-[1.05] transition-transform duration-500 group-hover:scale-102 ${
+                        !hasPlayableVideo ? "cursor-zoom-in" : ""
+                      }`}
                       sizes="(max-width: 768px) 100vw, 320px"
                       priority
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent pointer-events-none" />
 
-                    {/* Showreel Interactive Play/Pause Button */}
-                    <div
-                      onClick={() => setIsPlayingDemo(!isPlayingDemo)}
-                      className="absolute inset-0 flex flex-col items-center justify-center cursor-pointer bg-black/20 hover:bg-black/40 transition-colors"
+                    {/* Subtle Full-Screen Image Expand Trigger (preserves video play button when video exists) */}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setViewerOpen(true);
+                      }}
+                      aria-label={`View ${creator.name} photo full screen`}
+                      title="View full screen"
+                      className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-neutral-950/75 hover:bg-neutral-950 text-white backdrop-blur-md flex items-center justify-center border border-white/20 shadow-md cursor-pointer transition-colors"
                     >
-                      <div className="w-13 h-13 rounded-full bg-red-600 hover:scale-110 active:scale-95 text-white flex items-center justify-center shadow-xl transition-all">
-                        {isPlayingDemo ? (
-                          <Pause className="w-5 h-5 fill-current" />
-                        ) : (
-                          <Play className="w-5 h-5 fill-current ml-0.5" />
-                        )}
+                      <Maximize2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    {/* Showreel Interactive Play/Pause Button — rendered only when a playable video exists */}
+                    {hasPlayableVideo && (
+                      <div
+                        onClick={() => setIsPlayingDemo(!isPlayingDemo)}
+                        className="absolute inset-0 flex flex-col items-center justify-center cursor-pointer bg-black/20 hover:bg-black/40 transition-colors"
+                      >
+                        <div className="w-13 h-13 rounded-full bg-red-600 hover:scale-110 active:scale-95 text-white flex items-center justify-center shadow-xl transition-all">
+                          {isPlayingDemo ? (
+                            <Pause className="w-5 h-5 fill-current" />
+                          ) : (
+                            <Play className="w-5 h-5 fill-current ml-0.5" />
+                          )}
+                        </div>
+                        <span className="mt-2.5 text-[11px] font-semibold text-white tracking-wide bg-black/60 px-3 py-1 rounded-full backdrop-blur-sm border border-white/10">
+                          {isPlayingDemo ? "Pause Reel Preview" : "Play Verified Reel"}
+                        </span>
                       </div>
-                      <span className="mt-2.5 text-[11px] font-semibold text-white tracking-wide bg-black/60 px-3 py-1 rounded-full backdrop-blur-sm border border-white/10">
-                        {isPlayingDemo ? "Pause Reel Preview" : "Play Verified Reel"}
-                      </span>
-                    </div>
+                    )}
                   </>
                 )}
 
                 {/* Creator Handle Overlay */}
-                <div className="absolute bottom-3 left-3 right-3 text-white">
+                <div className="absolute bottom-3 left-3 right-3 text-white pointer-events-none">
                   <span className="font-mono text-xs text-neutral-300 font-medium">
                     {creator.handle}
                   </span>
                 </div>
               </div>
+
+              <FullScreenImageViewer
+                isOpen={viewerOpen}
+                onClose={() => setViewerOpen(false)}
+                src={creator.featuredImage}
+                alt={`${creator.name} (${creator.handle})`}
+                caption={`${creator.name} • ${creator.role}`}
+              />
 
               {/* Fast Snapshot Specs (Matches CMS / Admin Fields) */}
               <div className="bg-[#fafafa] border border-neutral-200/80 rounded-2xl p-4 space-y-2.5 text-xs">

@@ -6,35 +6,77 @@ import {
   MapPin, 
   CheckCircle2, 
   ArrowRight, 
-  MessageSquare 
+  MessageSquare
 } from "lucide-react";
-import { projectsData, ProjectItem } from "@/modules/projects";
-import { getProjectsFromDB } from "@/lib/db-service";
+import { ProjectItem } from "@/modules/projects";
+import { getProjectsFromDB, getSiteSettingsFromDB } from "@/lib/db-service";
+import { formatWhatsAppUrl } from "@/lib/whatsapp";
+import { ZoomableImageTrigger, ViewerImageItem } from "@/components/common/FullScreenImageViewer";
 
-async function getProjectBySlug(slug: string): Promise<ProjectItem | null> {
+export const dynamic = "force-dynamic";
+
+type ProjectLookupResult =
+  | { status: "ready"; project: ProjectItem }
+  | { status: "not_found"; project: null }
+  | { status: "error"; project: null };
+
+async function getProjectBySlug(slug: string): Promise<ProjectLookupResult> {
   const dbProjects = await getProjectsFromDB();
-  const list = dbProjects ?? projectsData;
-  return list.find((p) => p.slug === slug) || projectsData.find((p) => p.slug === slug) || null;
+  if (dbProjects === null) {
+    return { status: "error", project: null };
+  }
+  const found = dbProjects.find((p) => p.slug === slug) || null;
+  if (!found) {
+    return { status: "not_found", project: null };
+  }
+  return { status: "ready", project: found };
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  const project = await getProjectBySlug(slug);
-  if (!project) return { title: "Project Not Found" };
+  const lookup = await getProjectBySlug(slug);
+  if (lookup.status === "error") {
+    return { title: "Project Temporarily Unavailable — Portfolio" };
+  }
+  if (lookup.status === "not_found") {
+    return { title: "Project Not Found" };
+  }
 
   return {
-    title: `${project.title} | Design Nayan Portfolio`,
-    description: project.overview,
+    title: `${lookup.project.title} — Portfolio`,
+    description: lookup.project.overview,
   };
 }
 
 export default async function ProjectDetailPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  const project = await getProjectBySlug(slug);
+  const [lookup, siteSettings] = await Promise.all([
+    getProjectBySlug(slug),
+    getSiteSettingsFromDB(),
+  ]);
 
-  if (!project) {
+  if (lookup.status === "error") {
+    throw new Error("PORTFOLIO_DATA_UNAVAILABLE");
+  }
+
+  if (lookup.status === "not_found") {
     notFound();
   }
+
+  const project = lookup.project;
+
+  const rawWhatsapp = siteSettings?.contact?.whatsapp || siteSettings?.contact?.phone;
+
+  const uniqueGalleryUrls: string[] = [];
+  if (project.image) uniqueGalleryUrls.push(project.image);
+  for (const g of project.gallery || []) {
+    if (g && !uniqueGalleryUrls.includes(g)) uniqueGalleryUrls.push(g);
+  }
+  const viewerImages: ViewerImageItem[] = uniqueGalleryUrls.map((url, idx) => ({
+    src: url,
+    alt: idx === 0 ? project.title : `${project.title} — Gallery ${idx}`,
+    caption: idx === 0 ? `${project.title} • ${project.location}` : `${project.title} — View ${idx + 1}`,
+  }));
 
   return (
     <div className="min-h-screen bg-white select-none pb-20 font-sans">
@@ -68,10 +110,13 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
       <div className="max-w-5xl mx-auto px-4 sm:px-6 -mt-8 space-y-12">
         {/* Hero Image */}
         <div className="rounded-3xl overflow-hidden shadow-2xl border border-neutral-200 aspect-[16/10] bg-neutral-100">
-          <img
+          <ZoomableImageTrigger
             src={project.image}
             alt={project.title}
-            className="w-full h-full object-cover"
+            caption={`${project.title} • ${project.location}`}
+            images={viewerImages}
+            initialIndex={0}
+            imgClassName="w-full h-full object-cover"
           />
         </div>
 
@@ -124,11 +169,21 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
               Project Gallery
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              {project.gallery.map((img, idx) => (
-                <div key={idx} className="aspect-[4/3] rounded-2xl overflow-hidden border border-neutral-200 bg-neutral-100 shadow-sm">
-                  <img src={img} alt={`Gallery ${idx + 1}`} className="w-full h-full object-cover hover:scale-105 transition-transform duration-500" />
-                </div>
-              ))}
+              {project.gallery.map((img, idx) => {
+                const viewerIdx = Math.max(0, uniqueGalleryUrls.indexOf(img));
+                return (
+                  <div key={idx} className="aspect-[4/3] rounded-2xl overflow-hidden border border-neutral-200 bg-neutral-100 shadow-sm">
+                    <ZoomableImageTrigger
+                      src={img}
+                      alt={`${project.title} — Gallery ${idx + 1}`}
+                      caption={`${project.title} — Gallery ${idx + 1}`}
+                      images={viewerImages}
+                      initialIndex={viewerIdx}
+                      imgClassName="w-full h-full object-cover hover:scale-105 transition-transform duration-500"
+                    />
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -149,9 +204,10 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
 
           <div className="flex flex-row items-center gap-2.5 sm:gap-3 w-full md:w-auto">
             <a
-              href={`https://wa.me/918472934031?text=${encodeURIComponent(
+              href={formatWhatsAppUrl(
+                rawWhatsapp,
                 `Hi Design Nayan! I am interested in building a project similar to *${project.title}* (${project.categoryTag}).`
-              )}`}
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className="flex-1 md:flex-none px-4 sm:px-6 py-3 sm:py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md active:scale-95 text-center whitespace-nowrap"

@@ -4,7 +4,8 @@ import React, { useRef } from "react";
 import { Creator } from "../creators.types";
 import { TopCreatorsPyramid } from "./TopCreatorsPyramid";
 import { getTopCreators } from "../data";
-import { getSiteSettingsFromDB } from "@/lib/db-service";
+import { getSiteSettingsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { CATALOG_CACHE_VERSION_KEY, readClientCacheVersionToken } from "@/lib/catalog-state";
 import gsap from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { useGSAP } from "@gsap/react";
@@ -15,51 +16,68 @@ if (typeof window !== "undefined") {
 
 interface StatementEditorialProps {
   creators: Creator[];
+  initialTopCreatorIds?: string[] | null;
   onSelectCreator: (creator: Creator) => void;
 }
 
-export function StatementEditorial({ creators, onSelectCreator }: StatementEditorialProps) {
+function normalizeTopIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .map((item: any) => (typeof item === "string" ? item : item?.creatorId))
+    .filter(Boolean);
+}
+
+export function StatementEditorial({
+  creators,
+  initialTopCreatorIds,
+  onSelectCreator,
+}: StatementEditorialProps) {
   const containerRef = useRef<HTMLElement>(null);
-  const [topSpotlightCreators, setTopSpotlightCreators] = React.useState<Creator[]>(() =>
-    getTopCreators(creators)
+  const [topIds, setTopIds] = React.useState<string[] | undefined>(() =>
+    normalizeTopIds(initialTopCreatorIds)
   );
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
+
+  React.useEffect(() => {
+    if (initialTopCreatorIds !== undefined) {
+      setTopIds(normalizeTopIds(initialTopCreatorIds));
+    }
+  }, [initialTopCreatorIds]);
 
   React.useEffect(() => {
     let isMounted = true;
-    const resolveTop = () => {
-      try {
-        const stored = localStorage.getItem("dn_top_creators");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            const ids = parsed
-              .map((item: any) => (typeof item === "string" ? item : item?.creatorId))
-              .filter(Boolean);
-            setTopSpotlightCreators(getTopCreators(creators, ids));
-            return;
-          }
+
+    const refreshTopIds = (forceRefresh = false) => {
+      if (forceRefresh) clearClientMemoryCache();
+      getSiteSettingsFromDB().then((settings) => {
+        if (isMounted && settings && Array.isArray(settings.topCreatorIds)) {
+          setTopIds(normalizeTopIds(settings.topCreatorIds));
         }
-      } catch {}
-      setTopSpotlightCreators(getTopCreators(creators));
+      });
     };
 
-    resolveTop();
+    if (initialTopCreatorIds === undefined) {
+      refreshTopIds(false);
+    }
 
-    getSiteSettingsFromDB().then((settings) => {
-      if (isMounted && Array.isArray(settings?.topCreatorIds) && settings.topCreatorIds.length > 0) {
-        setTopSpotlightCreators(getTopCreators(creators, settings.topCreatorIds));
-        try {
-          localStorage.setItem("dn_top_creators", JSON.stringify(settings.topCreatorIds));
-        } catch {}
-      }
-    });
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      refreshTopIds(true);
+    };
 
-    window.addEventListener("storage", resolveTop);
+    window.addEventListener("storage", handleStorage);
     return () => {
       isMounted = false;
-      window.removeEventListener("storage", resolveTop);
+      window.removeEventListener("storage", handleStorage);
     };
-  }, [creators]);
+  }, [initialTopCreatorIds]);
+
+  const topSpotlightCreators = React.useMemo(
+    () => getTopCreators(creators, topIds),
+    [creators, topIds]
+  );
 
   useGSAP(
     () => {
@@ -257,24 +275,26 @@ export function StatementEditorial({ creators, onSelectCreator }: StatementEdito
         </div>
 
         {/* Top Creators of Month: Interactive Pyramid / Stacked Showcase (Seamless Flow, No Divider Border) */}
-        <div className="mt-12 sm:mt-16 pt-4 sm:pt-6">
-          
-          {/* Simple, Elegant Heading */}
-          <div className="pyramid-heading text-center mb-10 sm:mb-14">
-            <h3 className="text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight uppercase text-neutral-900">
-              TOP CREATORS OF MONTH
-            </h3>
-          </div>
+        {topSpotlightCreators.length > 0 && (
+          <div className="mt-12 sm:mt-16 pt-4 sm:pt-6">
+            
+            {/* Simple, Elegant Heading */}
+            <div className="pyramid-heading text-center mb-10 sm:mb-14">
+              <h3 className="text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight uppercase text-neutral-900">
+                TOP CREATORS OF MONTH
+              </h3>
+            </div>
 
-          {/* Interactive Pyramid Display for 5 Creators */}
-          <div className="pyramid-display">
-            <TopCreatorsPyramid
-              creators={topSpotlightCreators}
-              onSelectCreator={onSelectCreator}
-            />
-          </div>
+            {/* Interactive Pyramid Display for 5 Creators */}
+            <div className="pyramid-display">
+              <TopCreatorsPyramid
+                creators={topSpotlightCreators}
+                onSelectCreator={onSelectCreator}
+              />
+            </div>
 
-        </div>
+          </div>
+        )}
 
       </div>
     </section>

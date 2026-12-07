@@ -6,9 +6,80 @@ import {
   Hammer, 
   TrendingUp 
 } from "lucide-react";
-import { processSteps } from "../data/home.data";
+import { processSteps as fallbackProcessSteps, ProcessStep } from "../data/home.data";
 
-export function ProcessFlow() {
+const DEFAULT_STEP_ICONS = [
+  "FileText",
+  "BrainCircuit",
+  "CheckSquare",
+  "Hammer",
+  "TrendingUp",
+] as const;
+
+/**
+ * Resolves Home ProcessFlow steps from `site_settings.about_data.processSteps`.
+ * - Falls back to static `home.data.ts` steps only when DB data is unavailable,
+ *   missing, non-array, or contains exclusively malformed entries.
+ * - Preserves an explicitly saved empty array (`[]`) rather than replacing it with static defaults.
+ * - Preserves step ordering, fields, and optional `iconName` (defaulting by step position).
+ */
+export function resolveHomeProcessSteps(rawSteps: unknown): ProcessStep[] {
+  if (!Array.isArray(rawSteps)) {
+    return fallbackProcessSteps;
+  }
+
+  if (rawSteps.length === 0) {
+    return [];
+  }
+
+  const normalized: ProcessStep[] = [];
+  for (let idx = 0; idx < rawSteps.length; idx++) {
+    const item = rawSteps[idx];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+
+    const record = item as Record<string, unknown>;
+    const title = typeof record.title === "string" ? record.title.trim() : "";
+    const description = typeof record.description === "string" ? record.description.trim() : "";
+    if (!title && !description) {
+      continue;
+    }
+
+    const rawStep =
+      typeof record.step === "string" && record.step.trim()
+        ? record.step.trim()
+        : typeof record.stepNumber === "string" && record.stepNumber.trim()
+        ? record.stepNumber.trim()
+        : String(normalized.length + 1).padStart(2, "0");
+
+    const rawIcon =
+      typeof record.iconName === "string" && record.iconName.trim()
+        ? record.iconName.trim()
+        : DEFAULT_STEP_ICONS[normalized.length % DEFAULT_STEP_ICONS.length];
+
+    normalized.push({
+      step: rawStep,
+      stepNumber: rawStep,
+      title: title || `Step ${rawStep}`,
+      description,
+      iconName: rawIcon,
+    });
+  }
+
+  return normalized.length > 0 ? normalized : fallbackProcessSteps;
+}
+
+interface ProcessFlowProps {
+  steps?: unknown;
+}
+
+export function ProcessFlow({ steps }: ProcessFlowProps = {}) {
+  const activeSteps = resolveHomeProcessSteps(steps);
+  if (activeSteps.length === 0) {
+    return null;
+  }
+
   const getStepIcon = (iconName: string) => {
     const iconProps = { className: "w-5 h-5 text-rose-600 stroke-[1.75]" };
     switch (iconName) {
@@ -46,8 +117,8 @@ export function ProcessFlow() {
           <div className="hidden lg:block absolute top-7 left-12 right-12 h-0.5 border-t-2 border-dashed border-rose-200 pointer-events-none z-0" />
 
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-6 sm:gap-8 relative z-10">
-            {processSteps.map((step) => (
-              <div key={step.step} className="flex flex-col items-center text-center group">
+            {activeSteps.map((step, idx) => (
+              <div key={`${step.step}-${idx}`} className="flex flex-col items-center text-center group">
                 {/* Number & Icon Badge */}
                 <div className="w-14 h-14 rounded-2xl bg-white border-2 border-rose-100 group-hover:border-rose-500 shadow-md flex items-center justify-center mb-4 sm:mb-5 transition-all duration-300 group-hover:scale-110">
                   {getStepIcon(step.iconName)}
@@ -74,9 +145,9 @@ export function ProcessFlow() {
           {/* Straight Vertical Connector Line running through all 5 steps */}
           <div className="absolute top-6 bottom-6 left-[38px] w-0.5 border-l-2 border-dashed border-rose-300 pointer-events-none z-0" />
 
-          {processSteps.map((step) => (
+          {activeSteps.map((step, idx) => (
             <div
-              key={step.step}
+              key={`${step.step}-${idx}`}
               className="relative flex items-start gap-4 z-10"
             >
               {/* Step Icon Badge */}

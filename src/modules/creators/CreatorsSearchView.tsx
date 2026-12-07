@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useRef, useEffect } from "react";
+import React, { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { useSearchParams } from "next/navigation";
@@ -17,22 +17,24 @@ import {
   Sparkles,
   SlidersHorizontal,
   Check,
+  AlertCircle,
+  RefreshCw,
 } from "lucide-react";
-import { CREATORS_DATA } from "./data";
-import { Creator, CreatorCategory, DeliverableFormat, ReachTier } from "./creators.types";
+import { Creator, CreatorCategory, DeliverableFormat, ReachTier, CREATOR_CATEGORIES } from "./creators.types";
 import { CreatorProfileModal } from "./components/CreatorProfileModal";
 import { CampaignRosterBar } from "./components/CampaignRosterBar";
 import { CampaignBookingModal } from "./components/CampaignBookingModal";
-import { getCreatorsFromDB } from "@/lib/db-service";
+import { getCreatorsFromDB, normalizeCreatorsList, clearClientMemoryCache } from "@/lib/db-service";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
 const ALL_FILTER_CATEGORIES: CreatorCategory[] = [
   "All",
-  "High Fashion & Luxury",
-  "Viral UGC & Short-Form",
-  "3D & CGI Motion",
-  "Tech & Gadgets",
-  "Architecture & Spaces",
-  "Lifestyle & Travel",
+  ...CREATOR_CATEGORIES,
 ];
 
 const DELIVERABLE_FORMATS: (DeliverableFormat | "All")[] = [
@@ -97,9 +99,15 @@ const SYNONYMS: Record<string, string[]> = {
   interior: ["architecture", "spaces", "design", "home", "vitra"],
   travel: ["lifestyle", "places", "resort", "hotel", "explore", "city", "dubai", "bali"],
   lifestyle: ["travel", "fitness", "vlog", "everyday", "living"],
+  fitness: ["performance", "gym", "athlete", "health", "sport", "wellness"],
+  performance: ["fitness", "gym", "athlete", "health", "sport", "wellness"],
 };
 
-export function CreatorsSearchView() {
+interface CreatorsSearchViewProps {
+  initialCreators?: ServerHydratedList<Creator>;
+}
+
+export function CreatorsSearchView({ initialCreators }: CreatorsSearchViewProps = {}) {
   const searchParams = useSearchParams();
   const urlCategory = searchParams.get("category");
 
@@ -127,60 +135,74 @@ export function CreatorsSearchView() {
   const [selectedCreatorIds, setSelectedCreatorIds] = useState<string[]>([]);
   const [quickViewCreator, setQuickViewCreator] = useState<Creator | null>(null);
   const [isBookingOpen, setIsBookingOpen] = useState(false);
-  const [allCreators, setAllCreators] = useState<Creator[]>(CREATORS_DATA);
+  const [allCreators, setAllCreators] = useState<Creator[]>(() =>
+    initialCreators?.status === "ready" ? normalizeCreatorsList(initialCreators.items) : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialCreators ? initialCreators.status : "loading"
+  );
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    let isMounted = true;
-    const processCreators = (list: Creator[]) => {
-      return list.map((c: Creator) => {
-        let startingRate = c.startingRate || "₹15,000";
-        if (startingRate.includes("$")) {
-          const num = parseInt(startingRate.replace(/[^0-9]/g, ""), 10);
-          startingRate = `₹${(num >= 1000 ? num * 10 : num * 100).toLocaleString("en-IN")}`;
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialCreators) return;
+    if (initialCreators.status === "ready") {
+      setAllCreators(normalizeCreatorsList(initialCreators.items));
+      setStatus("ready");
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+    }
+  }, [initialCreators]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getCreatorsFromDB()
+      .then((dbData) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbData !== null) {
+          setAllCreators(normalizeCreatorsList(dbData));
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
         }
-        const packages = (c.packages || []).map((pkg) => {
-          let priceEstimate = pkg.priceEstimate || "";
-          if (priceEstimate.includes("$")) {
-            const num = parseInt(priceEstimate.replace(/[^0-9]/g, ""), 10);
-            priceEstimate = `₹${(num >= 1000 ? num * 10 : num * 100).toLocaleString("en-IN")}`;
-          }
-          return { ...pkg, priceEstimate };
-        });
-        return { ...c, startingRate, packages };
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
       });
-    };
-
-    const loadCreators = () => {
-      const saved = localStorage.getItem("dn_creators");
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            const migrated = processCreators(parsed);
-            setAllCreators(migrated);
-          }
-        } catch {}
-      }
-    };
-
-    loadCreators();
-    window.addEventListener("storage", loadCreators);
-
-    getCreatorsFromDB().then((dbData) => {
-      if (isMounted && dbData !== null) {
-        const migrated = processCreators(dbData);
-        setAllCreators(migrated);
-        try {
-          localStorage.setItem("dn_creators", JSON.stringify(dbData));
-        } catch {}
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadCreators);
-    };
   }, []);
+
+  useEffect(() => {
+    if (!initialCreators) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialCreators, fetchLatest]);
 
   const filterPopoverRef = useRef<HTMLDivElement>(null);
   const suggestedScrollRef = useRef<HTMLDivElement>(null);
@@ -406,7 +428,7 @@ export function CreatorsSearchView() {
   ]);
 
   return (
-    <div className="min-h-screen bg-[#fcfcfb] text-neutral-900 selection:bg-red-600 selection:text-white pt-20 sm:pt-22 pb-24">
+    <div className="min-h-screen bg-[#fcfcfb] text-neutral-900 selection:bg-red-600 selection:text-white pt-4 sm:pt-6 md:pt-8 pb-24">
       <div className="max-w-7xl mx-auto px-5 sm:px-8">
         
         {/* Sleek Thin Top Strip: Back Button + Title + Campaign Button */}
@@ -766,8 +788,28 @@ export function CreatorsSearchView() {
               </button>
             </div>
 
-            {/* No Results Fallback */}
-            {filteredCreators.length === 0 ? (
+            {/* Loading / Error / No Results Fallback */}
+            {status === "loading" ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-5">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div key={idx} className="aspect-square rounded-2xl bg-neutral-100 border border-neutral-200/80 animate-pulse" />
+                ))}
+              </div>
+            ) : status === "error" ? (
+              <div className="py-20 text-center max-w-md mx-auto space-y-3">
+                <AlertCircle className="w-8 h-8 text-rose-600 mx-auto" />
+                <h4 className="text-sm font-bold text-neutral-900">Unable to load creators right now</h4>
+                <p className="text-xs text-neutral-500">Please check your connection and try again.</p>
+                <button
+                  type="button"
+                  onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-mono font-semibold uppercase tracking-wider cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : filteredCreators.length === 0 ? (
               <div className="py-20 text-center max-w-md mx-auto">
                 <div className="w-12 h-12 rounded-full bg-neutral-100 flex items-center justify-center mx-auto mb-3.5 text-neutral-400">
                   <Search className="w-5 h-5" />

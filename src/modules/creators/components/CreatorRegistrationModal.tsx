@@ -18,9 +18,12 @@ import {
   FileText,
   ShieldCheck,
   MessageSquare,
+  AlertCircle,
 } from "lucide-react";
-import { addInquiry } from "@/app/admin/inquiries-shared";
+import { serverSubmitPublicInquiry } from "@/lib/admin-actions";
 import { CREATOR_CATEGORIES, CREATOR_REACH_TIERS } from "../creators.types";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
 
 interface CreatorRegistrationModalProps {
   isOpen: boolean;
@@ -33,6 +36,12 @@ export function CreatorRegistrationModal({
 }: CreatorRegistrationModalProps) {
   const [submitted, setSubmitted] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+
+  React.useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
+  }, []);
   const [formData, setFormData] = useState({
     name: "",
     platform: "Instagram",
@@ -51,11 +60,12 @@ export function CreatorRegistrationModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setLoading(true);
+    setErrorMsg(null);
 
     try {
-      // 1. Register inquiry into shared storage for Admin Dashboard
-      addInquiry({
+      const res = await serverSubmitPublicInquiry({
         name: `${formData.name.trim()} (${formData.platform}: ${formData.handle.trim()})`,
         phone: formData.phone.trim(),
         email: formData.email.trim(),
@@ -67,13 +77,16 @@ export function CreatorRegistrationModal({
           formData.portfolioLink.trim() || "Not provided"
         } | About: ${formData.message.trim() || "Ready for campaigns"}`,
         location: formData.location.trim() || "Assam, India",
-        status: "NEW",
-        date: "Just now",
       });
 
+      if (!res.ok) {
+        setErrorMsg(res.error || "Unable to submit your creator application right now. Please try again.");
+        return;
+      }
+
       setSubmitted(true);
-    } catch (err) {
-      console.error("Error submitting creator registration:", err);
+    } catch {
+      setErrorMsg("Unable to submit your creator application right now. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -81,6 +94,7 @@ export function CreatorRegistrationModal({
 
   const handleResetAndClose = () => {
     setSubmitted(false);
+    setErrorMsg(null);
     setFormData({
       name: "",
       platform: "Instagram",
@@ -97,15 +111,14 @@ export function CreatorRegistrationModal({
     onClose();
   };
 
-  const waText = encodeURIComponent(
+  const waMessage =
     `Hi Design Nayan! I just submitted an application to join as a Creator.\n` +
-      `Name: ${formData.name}\n` +
-      `Platform: ${formData.platform}\n` +
-      `Handle: ${formData.handle}\n` +
-      `Category: ${formData.category}\n` +
-      `Reach: ${formData.reachTier}\n` +
-      `Looking forward to connecting with your team!`
-  );
+    `Name: ${formData.name}\n` +
+    `Platform: ${formData.platform}\n` +
+    `Handle: ${formData.handle}\n` +
+    `Category: ${formData.category}\n` +
+    `Reach: ${formData.reachTier}\n` +
+    `Looking forward to connecting with your team!`;
 
   return (
     <div
@@ -183,7 +196,7 @@ export function CreatorRegistrationModal({
               {/* Action Buttons */}
               <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
                 <a
-                  href={`https://wa.me/918472934031?text=${waText}`}
+                  href={formatWhatsAppUrl(whatsappRaw, waMessage)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="w-full sm:w-auto px-6 py-3 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-md cursor-pointer"
@@ -211,6 +224,13 @@ export function CreatorRegistrationModal({
               </div>
 
               <form onSubmit={handleSubmit} className="space-y-4">
+                {errorMsg && (
+                  <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{errorMsg}</span>
+                  </div>
+                )}
+
                 {/* 1. Name & Social Handle with App Selector */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>

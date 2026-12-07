@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { 
@@ -26,24 +26,34 @@ import {
   Users,
   ArrowRight,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
 import { allServices, serviceCategories, ServiceItem } from "../data/home.data";
 import { StudioServiceDetail } from "@/modules/studio/types/studio.types";
 import { BuildServiceDetail } from "@/modules/build/types/build.types";
-import { getStudioServicesFromDB, getBuildServicesFromDB } from "@/lib/db-service";
+import { getStudioServicesFromDB, getBuildServicesFromDB, clearClientMemoryCache } from "@/lib/db-service";
 import { cn } from "@/lib/utils";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
 interface ServicesGridProps {
   isFullPage?: boolean;
+  initialStudioServices?: ServerHydratedList<StudioServiceDetail>;
+  initialBuildServices?: ServerHydratedList<BuildServiceDetail>;
 }
 
 const computeActiveServices = (
   savedStudio?: StudioServiceDetail[] | null,
   savedBuild?: BuildServiceDetail[] | null
 ): ServiceItem[] => {
-  const hasStudio = Array.isArray(savedStudio) && savedStudio.length > 0;
-  const hasBuild = Array.isArray(savedBuild) && savedBuild.length > 0;
+  const hasStudio = Array.isArray(savedStudio);
+  const hasBuild = Array.isArray(savedBuild);
 
   if (!hasStudio && !hasBuild) {
     return allServices;
@@ -65,18 +75,19 @@ const computeActiveServices = (
 
   // 1. Maintain the balanced curated layout from allServices, updating any edited items
   for (const base of allServices) {
-    if (base.destinationHub === "STUDIO") {
+    if (base.destinationHub === "STUDIO" || base.destinationHub === "CREATORS") {
       if (hasStudio) {
         const updated = studioMap.get(base.id);
         if (updated) {
+          const isCreatorsHub = base.destinationHub === "CREATORS";
           result.push({
             id: updated.id,
             title: updated.title,
             description: updated.description,
             category: updated.category,
             iconName: updated.iconName || base.iconName,
-            link: `/studio?service=${updated.id}`,
-            destinationHub: "STUDIO",
+            link: isCreatorsHub ? base.link : `/studio?service=${updated.id}`,
+            destinationHub: isCreatorsHub ? "CREATORS" : "STUDIO",
           });
           seenIds.add(updated.id);
         }
@@ -104,7 +115,6 @@ const computeActiveServices = (
         seenIds.add(base.id);
       }
     } else {
-      // CREATORS or other hubs
       result.push(base);
       seenIds.add(base.id);
     }
@@ -149,66 +159,90 @@ const computeActiveServices = (
   return result;
 };
 
-export function ServicesGrid({ isFullPage = false }: ServicesGridProps) {
+export function ServicesGrid({
+  isFullPage = false,
+  initialStudioServices,
+  initialBuildServices,
+}: ServicesGridProps) {
   const router = useRouter();
   const [selectedCategory, setSelectedCategory] = useState<string>("ALL");
   const [isExpanded, setIsExpanded] = useState<boolean>(false);
-  const [servicesList, setServicesList] = useState<ServiceItem[]>(allServices);
+  const hasInitialBoth = Boolean(initialStudioServices && initialBuildServices);
+  const initialReady =
+    initialStudioServices?.status === "ready" && initialBuildServices?.status === "ready";
+  const initialError =
+    initialStudioServices?.status === "error" || initialBuildServices?.status === "error";
+
+  const [servicesList, setServicesList] = useState<ServiceItem[]>(() =>
+    initialReady
+      ? computeActiveServices(initialStudioServices!.items, initialBuildServices!.items)
+      : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    hasInitialBoth ? (initialError ? "error" : "ready") : "loading"
+  );
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    const loadFromLocalStorage = () => {
-      let studio: StudioServiceDetail[] | null = null;
-      let build: BuildServiceDetail[] | null = null;
-      try {
-        const rawStudio = localStorage.getItem("dn_studio_services");
-        if (rawStudio) studio = JSON.parse(rawStudio);
-      } catch {}
-      try {
-        const rawBuild = localStorage.getItem("dn_build_services");
-        if (rawBuild) build = JSON.parse(rawBuild);
-      } catch {}
-      if (studio || build) {
-        setServicesList(computeActiveServices(studio, build));
-      }
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialStudioServices || !initialBuildServices) return;
+    if (initialStudioServices.status === "ready" && initialBuildServices.status === "ready") {
+      setServicesList(computeActiveServices(initialStudioServices.items, initialBuildServices.items));
+      setStatus("ready");
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+    }
+  }, [initialStudioServices, initialBuildServices]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    Promise.all([getStudioServicesFromDB(), getBuildServicesFromDB()])
+      .then(([dbStudio, dbBuild]) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbStudio !== null && dbBuild !== null) {
+          setServicesList(computeActiveServices(dbStudio, dbBuild));
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!hasInitialBoth) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
     };
 
-    loadFromLocalStorage();
-
-    Promise.all([getStudioServicesFromDB(), getBuildServicesFromDB()]).then(([dbStudio, dbBuild]) => {
-      let updatedStudio = null;
-      let updatedBuild = null;
-      if (dbStudio) {
-        updatedStudio = dbStudio;
-        try {
-          localStorage.setItem("dn_studio_services", JSON.stringify(dbStudio));
-        } catch {}
-      }
-      if (dbBuild) {
-        updatedBuild = dbBuild;
-        try {
-          localStorage.setItem("dn_build_services", JSON.stringify(dbBuild));
-        } catch {}
-      }
-      if (updatedStudio || updatedBuild) {
-        if (!updatedStudio) {
-          try {
-            const raw = localStorage.getItem("dn_studio_services");
-            if (raw) updatedStudio = JSON.parse(raw);
-          } catch {}
-        }
-        if (!updatedBuild) {
-          try {
-            const raw = localStorage.getItem("dn_build_services");
-            if (raw) updatedBuild = JSON.parse(raw);
-          } catch {}
-        }
-        setServicesList(computeActiveServices(updatedStudio, updatedBuild));
-      }
-    });
-
-    window.addEventListener("storage", loadFromLocalStorage);
-    return () => window.removeEventListener("storage", loadFromLocalStorage);
-  }, []);
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [hasInitialBoth, fetchLatest]);
 
   const isAll = selectedCategory === "ALL";
 
@@ -312,6 +346,34 @@ export function ServicesGrid({ isFullPage = false }: ServicesGridProps) {
         </div>
 
         {/* Compact App-Style Grid: 2 columns on mobile, 3 on tablet, 5 on desktop (2 rows by default in ALL) */}
+        {status === "loading" ? (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-4 md:gap-5 mb-8 sm:mb-10">
+            {[0, 1, 2, 3, 4].map((idx) => (
+              <div key={idx} className="p-5 rounded-2xl bg-white border border-neutral-200/80 space-y-3 animate-pulse">
+                <div className="w-10 h-10 rounded-xl bg-neutral-200/80" />
+                <div className="h-4 w-3/4 bg-neutral-200/80 rounded" />
+                <div className="h-3 w-full bg-neutral-200/60 rounded" />
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center space-y-3 mb-8 sm:mb-10">
+            <AlertCircle className="w-6 h-6 text-rose-600 mx-auto" />
+            <p className="text-sm font-semibold text-neutral-900">Unable to load services right now.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : filteredServices.length === 0 ? (
+          <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center space-y-2 mb-8 sm:mb-10">
+            <p className="text-sm font-semibold text-neutral-900">No services available in this category yet.</p>
+          </div>
+        ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5 sm:gap-4 md:gap-5 mb-8 sm:mb-10">
           {filteredServices.map((service, idx) => {
             // Visibility: 2 rows by default in ALL tab (mobile: 4 items, tablet: 6 items, desktop: 10 items)
@@ -418,9 +480,10 @@ export function ServicesGrid({ isFullPage = false }: ServicesGridProps) {
 
           })}
         </div>
+        )}
 
         {/* View All Services / Show Less Toggle Button (Unified for Mobile, Tablet & Desktop) */}
-        {isAll && (
+        {isAll && status === "ready" && filteredServices.length > 0 && (
           <div className="flex justify-center pt-1 sm:pt-2">
             <button
               onClick={() => {

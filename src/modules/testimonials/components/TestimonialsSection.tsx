@@ -1,45 +1,93 @@
 "use client";
 
-import React, { useRef, useState, useEffect } from "react";
+import React, { useRef, useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { Star, ChevronLeft, ChevronRight, MessageSquareQuote, ArrowRight } from "lucide-react";
-import { testimonialsData } from "../data/testimonials.data";
+import { Star, ChevronLeft, ChevronRight, MessageSquareQuote, ArrowRight, AlertCircle, RefreshCw } from "lucide-react";
 import { TestimonialItem } from "../types/testimonials.types";
-import { getTestimonialsFromDB } from "@/lib/db-service";
+import { getTestimonialsFromDB, clearClientMemoryCache } from "@/lib/db-service";
 import { cn } from "@/lib/utils";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
-export function TestimonialsSection() {
+interface TestimonialsSectionProps {
+  initialTestimonials?: ServerHydratedList<TestimonialItem>;
+}
+
+export function TestimonialsSection({ initialTestimonials }: TestimonialsSectionProps = {}) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [testimonialsList, setTestimonialsList] = useState<TestimonialItem[]>(testimonialsData);
+  const [testimonialsList, setTestimonialsList] = useState<TestimonialItem[]>(() =>
+    initialTestimonials?.status === "ready" ? initialTestimonials.items : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialTestimonials ? initialTestimonials.status : "loading"
+  );
   const [activeIndex, setActiveIndex] = useState(0);
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    const loadFromStorage = () => {
-      try {
-        const saved = localStorage.getItem("dn_testimonials");
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setTestimonialsList(parsed);
-          }
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialTestimonials) return;
+    if (initialTestimonials.status === "ready") {
+      setTestimonialsList(initialTestimonials.items);
+      setStatus("ready");
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+    }
+  }, [initialTestimonials]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getTestimonialsFromDB()
+      .then((dbList) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbList !== null) {
+          setTestimonialsList(dbList);
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
         }
-      } catch {}
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!initialTestimonials) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
     };
 
-    loadFromStorage();
-
-    getTestimonialsFromDB().then((dbList) => {
-      if (dbList) {
-        setTestimonialsList(dbList);
-        try {
-          localStorage.setItem("dn_testimonials", JSON.stringify(dbList));
-        } catch {}
-      }
-    });
-
-    window.addEventListener("storage", loadFromStorage);
-    return () => window.removeEventListener("storage", loadFromStorage);
-  }, []);
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialTestimonials, fetchLatest]);
 
   // Ensure carousel always starts at the first card on load or updates
   useEffect(() => {
@@ -116,6 +164,47 @@ export function TestimonialsSection() {
         </div>
 
         {/* Testimonials Carousel */}
+        {status === "loading" ? (
+          <div className="flex gap-4 sm:gap-6 overflow-hidden pb-3 sm:pb-4">
+            {[0, 1, 2].map((idx) => (
+              <div
+                key={idx}
+                className="shrink-0 w-[260px] sm:w-[320px] md:w-[350px] lg:w-[380px] rounded-xl sm:rounded-2xl bg-white border border-neutral-200/80 p-5 sm:p-7 space-y-4 animate-pulse"
+              >
+                <div className="h-4 w-24 bg-neutral-200/80 rounded" />
+                <div className="space-y-2">
+                  <div className="h-3 w-full bg-neutral-200/60 rounded" />
+                  <div className="h-3 w-5/6 bg-neutral-200/60 rounded" />
+                </div>
+                <div className="flex items-center gap-3 pt-3 border-t border-neutral-100">
+                  <div className="w-9 h-9 rounded-full bg-neutral-200/80" />
+                  <div className="space-y-1.5 flex-1">
+                    <div className="h-3 w-28 bg-neutral-200/80 rounded" />
+                    <div className="h-2.5 w-20 bg-neutral-200/60 rounded" />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center space-y-3">
+            <AlertCircle className="w-6 h-6 text-rose-600 mx-auto" />
+            <p className="text-sm font-semibold text-neutral-900">Unable to load client testimonials right now.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : displayedTestimonials.length === 0 ? (
+          <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center space-y-2">
+            <p className="text-sm font-semibold text-neutral-900">No client testimonials published yet.</p>
+            <p className="text-xs text-neutral-500">Verified client reviews will appear here once published.</p>
+          </div>
+        ) : (
         <div
           ref={scrollRef}
           onScroll={handleScroll}
@@ -177,8 +266,10 @@ export function TestimonialsSection() {
             </span>
           </Link>
         </div>
+        )}
 
         {/* Mobile Swipe Indicator Dots */}
+        {status === "ready" && displayedTestimonials.length > 0 && (
         <div className="flex md:hidden items-center justify-center gap-1.5 pt-3 sm:pt-4">
           {[...displayedTestimonials, { id: "view-more" }].map((_, idx) => (
             <button
@@ -197,6 +288,7 @@ export function TestimonialsSection() {
             />
           ))}
         </div>
+        )}
 
       </div>
     </section>

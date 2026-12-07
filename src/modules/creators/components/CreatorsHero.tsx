@@ -11,12 +11,14 @@ if (typeof window !== "undefined") {
 }
 
 interface CreatorsHeroProps {
+  activeCreatorsCount?: number;
   onExploreClick: () => void;
   onBookClick: () => void;
   onRegisterClick?: () => void;
 }
 
 export function CreatorsHero({
+  activeCreatorsCount,
   onExploreClick,
   onBookClick,
   onRegisterClick,
@@ -210,7 +212,9 @@ export function CreatorsHero({
           <div className="flex items-center gap-3 sm:gap-6 shrink-0">
             <span className="text-white flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              12 CREATORS ACTIVE
+              {typeof activeCreatorsCount === "number"
+                ? `${activeCreatorsCount} ${activeCreatorsCount === 1 ? "CREATOR" : "CREATORS"} ACTIVE`
+                : "CREATORS ACTIVE"}
             </span>
             <span className="hidden sm:inline text-neutral-600">•</span>
             <span className="hidden sm:inline">48H PRODUCTION TURNAROUND</span>

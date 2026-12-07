@@ -8,6 +8,7 @@ import { mainNav } from "@/config/navigation";
 import { siteConfig } from "@/config/site";
 import { Logo } from "@/components/common/Logo";
 import { getSiteSettingsFromDB } from "@/lib/db-service";
+import { formatWhatsAppUrl } from "@/lib/whatsapp";
 import { cn } from "@/lib/utils";
 
 export function Navbar() {
@@ -94,7 +95,7 @@ export function Navbar() {
         <div className="flex items-center gap-2 sm:gap-3">
           {/* Mobile Quick WhatsApp / Call Trigger */}
           <a
-            href={whatsappUrl}
+            href={formatWhatsAppUrl(whatsappUrl)}
             target="_blank"
             rel="noopener noreferrer"
             className="md:hidden w-9 h-9 rounded-full flex items-center justify-center active:scale-95 transition-transform bg-rose-50 border border-rose-200 text-rose-600"

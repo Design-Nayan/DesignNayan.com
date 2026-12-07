@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useRef, useCallback, useEffect } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { 
@@ -15,24 +15,44 @@ import {
   CheckCircle2, 
   Hotel, 
   MessageSquare, 
-  X
+  Maximize2,
+  X,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
-import { vacationHomesAndHotels, stayLocations, StayProperty } from "../data/stay.data";
+import { stayLocations, StayProperty } from "../data/stay.data";
 import { cn } from "@/lib/utils";
-import { getStayHotelsFromDB } from "@/lib/db-service";
+import { getStayHotelsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import { FullScreenImageViewer } from "@/components/common/FullScreenImageViewer";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
-export function HotelsCatalogView() {
+interface HotelsCatalogViewProps {
+  initialHotels?: ServerHydratedList<StayProperty>;
+}
+
+export function HotelsCatalogView({ initialHotels }: HotelsCatalogViewProps = {}) {
   const searchParams = useSearchParams();
   const initialPropertyId = searchParams.get("property");
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedLocation, setSelectedLocation] = useState("All Locations");
   const [selectedCategory, setSelectedCategory] = useState("ALL");
-  const [selectedProperty, setSelectedProperty] = useState<StayProperty | null>(
-    initialPropertyId 
-      ? vacationHomesAndHotels.find((p) => p.id === initialPropertyId) || null 
-      : null
-  );
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+
+  React.useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
+  }, []);
+  const [selectedProperty, setSelectedProperty] = useState<StayProperty | null>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [isHotelsLoaded, setIsHotelsLoaded] = useState(false);
+  const dismissedPropertyParamRef = React.useRef<string | null>(null);
 
   // Close on Escape key and prevent background scroll while open
   React.useEffect(() => {
@@ -40,6 +60,9 @@ export function HotelsCatalogView() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (initialPropertyId) {
+          dismissedPropertyParamRef.current = initialPropertyId;
+        }
         setSelectedProperty(null);
       }
     };
@@ -52,37 +75,103 @@ export function HotelsCatalogView() {
       window.removeEventListener("keydown", handleKeyDown);
       document.body.style.overflow = originalOverflow;
     };
-  }, [selectedProperty]);
+  }, [selectedProperty, initialPropertyId]);
 
-  const [hotelsList, setHotelsList] = useState<StayProperty[]>(vacationHomesAndHotels);
+  const [hotelsList, setHotelsList] = useState<StayProperty[]>(() =>
+    initialHotels?.status === "ready" ? initialHotels.items : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialHotels ? initialHotels.status : "loading"
+  );
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
+
+  useEffect(() => {
+    statusRef.current = status;
+    if (status !== "loading") setIsHotelsLoaded(true);
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialHotels) return;
+    if (initialHotels.status === "ready") {
+      setHotelsList(initialHotels.items);
+      setStatus("ready");
+      setIsHotelsLoaded(true);
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+      setIsHotelsLoaded(true);
+    }
+  }, [initialHotels]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getStayHotelsFromDB()
+      .then((dbHotels) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbHotels !== null) {
+          setHotelsList(dbHotels);
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+        setIsHotelsLoaded(true);
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+        setIsHotelsLoaded(true);
+      });
+  }, []);
 
   React.useEffect(() => {
-    let isMounted = true;
-    const loadFromStorage = () => {
-      try {
-        const saved = localStorage.getItem("dn_stay_hotels");
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) setHotelsList(parsed);
-        }
-      } catch {}
+    if (!initialHotels) {
+      fetchLatest({ background: false });
+    } else {
+      setIsHotelsLoaded(true);
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
     };
 
-    loadFromStorage();
-    window.addEventListener("storage", loadFromStorage);
-
-    getStayHotelsFromDB().then((dbHotels) => {
-      if (isMounted && dbHotels !== null) {
-        setHotelsList(dbHotels);
-        try { localStorage.setItem("dn_stay_hotels", JSON.stringify(dbHotels)); } catch {}
-      }
-    });
-
+    window.addEventListener("storage", handleStorage);
     return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadFromStorage);
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
     };
-  }, []);
+  }, [initialHotels, fetchLatest]);
+
+  React.useEffect(() => {
+    if (dismissedPropertyParamRef.current && dismissedPropertyParamRef.current !== initialPropertyId) {
+      dismissedPropertyParamRef.current = null;
+    }
+
+    if (!isHotelsLoaded) return;
+
+    if (!initialPropertyId) {
+      return;
+    }
+
+    if (dismissedPropertyParamRef.current === initialPropertyId) {
+      return;
+    }
+
+    const matchedHotel =
+      hotelsList.find((p) => p.id === initialPropertyId || p.slug === initialPropertyId) || null;
+    setSelectedProperty(matchedHotel);
+  }, [initialPropertyId, hotelsList, isHotelsLoaded]);
 
   const categories = ["ALL", "Vacation Home", "Boutique Hotel", "Luxury Resort", "Architectural Homestay"];
 
@@ -209,8 +298,66 @@ export function HotelsCatalogView() {
 
       {/* 2. Properties Catalog Grid */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 -mt-6">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
-          {filteredProperties.map((stay) => (
+        {status === "loading" ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="rounded-3xl bg-white border border-neutral-200/90 overflow-hidden shadow-lg animate-pulse">
+                <div className="aspect-[16/11] bg-neutral-200/70" />
+                <div className="p-6 space-y-3">
+                  <div className="h-4 w-2/3 bg-neutral-200/80 rounded" />
+                  <div className="h-3 w-full bg-neutral-200/60 rounded" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="text-center py-16 sm:py-20 px-4 bg-white rounded-3xl border border-neutral-200/90 shadow-lg space-y-4">
+            <AlertCircle className="w-8 h-8 text-rose-600 mx-auto" />
+            <h3 className="text-base sm:text-lg font-bold text-neutral-950">Unable to load stay properties right now</h3>
+            <p className="text-xs sm:text-sm text-neutral-500 max-w-md mx-auto">Please check your connection and try again.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shadow-sm"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : isHotelsLoaded && filteredProperties.length === 0 ? (
+          <div className="text-center py-16 sm:py-20 px-4 bg-white rounded-3xl border border-neutral-200/90 shadow-lg space-y-4">
+            <div className="w-12 h-12 rounded-2xl bg-neutral-100 text-neutral-500 flex items-center justify-center mx-auto">
+              <Search className="w-5 h-5" />
+            </div>
+            <h3 className="text-base sm:text-lg font-bold text-neutral-950">
+              {hotelsList.length === 0
+                ? "No stay properties are currently listed"
+                : "No matching stay properties found"}
+            </h3>
+            <p className="text-xs sm:text-sm text-neutral-500 max-w-md mx-auto">
+              {hotelsList.length === 0
+                ? "New curated hotels, homestays, and vacation properties will appear here once published."
+                : "Try adjusting your search keywords, location, or property category filters."}
+            </p>
+            {(searchQuery ||
+              selectedLocation !== "All Locations" ||
+              selectedCategory !== "ALL") && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSelectedLocation("All Locations");
+                  setSelectedCategory("ALL");
+                }}
+                className="px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider transition-all active:scale-95 cursor-pointer shadow-sm"
+              >
+                Reset Filters
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-8">
+            {filteredProperties.map((stay) => (
             <div
               key={stay.id}
               onClick={() => setSelectedProperty(stay)}
@@ -303,13 +450,19 @@ export function HotelsCatalogView() {
               </div>
             </div>
           ))}
-        </div>
+          </div>
+        )}
       </section>
 
       {/* 3. Hotel Details Modal */}
       {selectedProperty && (
         <div 
-          onClick={() => setSelectedProperty(null)}
+          onClick={() => {
+            if (initialPropertyId) {
+              dismissedPropertyParamRef.current = initialPropertyId;
+            }
+            setSelectedProperty(null);
+          }}
           data-lenis-prevent="true"
           className="fixed inset-0 z-[200] bg-neutral-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 overflow-y-auto animate-in fade-in duration-200"
         >
@@ -327,7 +480,12 @@ export function HotelsCatalogView() {
               </div>
 
               <button
-                onClick={() => setSelectedProperty(null)}
+                onClick={() => {
+                  if (initialPropertyId) {
+                    dismissedPropertyParamRef.current = initialPropertyId;
+                  }
+                  setSelectedProperty(null);
+                }}
                 className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-neutral-100 hover:bg-neutral-200 active:scale-95 text-neutral-700 hover:text-neutral-950 flex items-center justify-center transition-all cursor-pointer border border-neutral-200 shadow-2xs"
                 aria-label="Close"
                 title="Close (Esc)"
@@ -342,18 +500,34 @@ export function HotelsCatalogView() {
               onTouchMove={(e) => e.stopPropagation()}
               className="overflow-y-auto overscroll-contain flex-1 min-h-0 p-4 sm:p-6 space-y-4"
             >
-              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden">
-                <img
-                  src={selectedProperty.image}
-                  alt={selectedProperty.title}
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute top-3 left-3 sm:top-4 sm:left-4">
+              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden group">
+                <button
+                  type="button"
+                  onClick={() => setViewerOpen(true)}
+                  aria-label={`View ${selectedProperty.title} full screen`}
+                  className="block w-full h-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                >
+                  <img
+                    src={selectedProperty.image}
+                    alt={selectedProperty.title}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <div className="absolute top-3 left-3 sm:top-4 sm:left-4 pointer-events-none">
                   <span className="px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-md bg-neutral-950/80 backdrop-blur-md text-[9px] sm:text-xs font-bold tracking-wider text-white uppercase font-mono shadow-sm">
                     {selectedProperty.category}
                   </span>
                 </div>
-                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white">
+                <button
+                  type="button"
+                  onClick={() => setViewerOpen(true)}
+                  aria-label={`Expand ${selectedProperty.title} photo`}
+                  title="View full screen"
+                  className="absolute top-3 right-3 sm:top-4 sm:right-4 z-10 w-8 h-8 rounded-full bg-neutral-950/75 hover:bg-neutral-950 text-white backdrop-blur-md flex items-center justify-center border border-white/20 shadow-md cursor-pointer transition-colors"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white pointer-events-none">
                   <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-[10px] sm:text-xs text-white font-medium mb-1.5 shadow-2xs">
                     <MapPin className="w-3 h-3 text-white shrink-0" />
                     <span>{selectedProperty.location}</span>
@@ -408,9 +582,10 @@ export function HotelsCatalogView() {
 
             <div className="p-3 sm:p-4 border-t border-neutral-200/80 bg-neutral-50 flex flex-row items-center gap-2 sm:gap-3 shrink-0">
               <a
-                href={`https://wa.me/918472934031?text=${encodeURIComponent(
+                href={formatWhatsAppUrl(
+                  whatsappRaw,
                   `Hi Design Nayan Stay! I am interested in booking *${selectedProperty.title}* in ${selectedProperty.city} (Starting ₹${selectedProperty.pricePerNight.toLocaleString()}/night). Please share availability.`
-                )}`}
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex-1 py-2.5 sm:py-3 px-2 sm:px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all text-center whitespace-nowrap"
@@ -431,6 +606,14 @@ export function HotelsCatalogView() {
           </div>
         </div>
       )}
+
+      <FullScreenImageViewer
+        isOpen={viewerOpen && Boolean(selectedProperty)}
+        onClose={() => setViewerOpen(false)}
+        src={selectedProperty?.image}
+        alt={selectedProperty?.title || "Hotel preview"}
+        caption={selectedProperty ? `${selectedProperty.title} • ${selectedProperty.location}` : undefined}
+      />
 
     </div>
   );

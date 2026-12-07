@@ -7,6 +7,7 @@ export interface AboutProcessStep {
   step: string;
   title: string;
   description: string;
+  iconName?: string;
 }
 
 export interface AboutPageData {

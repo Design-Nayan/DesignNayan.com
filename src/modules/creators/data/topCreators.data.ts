@@ -50,15 +50,27 @@ export const TOP_CREATORS_SPOTLIGHT: TopCreatorSpotlight[] = [
  */
 export function getTopCreators(
   customRoster: Creator[],
-  customSpotlightIds?: string[]
+  customSpotlightIds?: string[] | null
 ): Creator[] {
   if (!customRoster || customRoster.length === 0) return [];
 
-  const spotlightIds =
-    customSpotlightIds && customSpotlightIds.length > 0
-      ? customSpotlightIds
-      : TOP_CREATORS_SPOTLIGHT.map((s) => s.creatorId);
+  // When an explicit array is passed (even if empty []), honor that exact admin selection
+  if (Array.isArray(customSpotlightIds)) {
+    if (customSpotlightIds.length === 0) {
+      return [];
+    }
+    const resolvedExplicit: Creator[] = [];
+    for (const id of customSpotlightIds) {
+      const found = customRoster.find((c) => c.id === id);
+      if (found && !resolvedExplicit.some((r) => r.id === found.id)) {
+        resolvedExplicit.push(found);
+      }
+    }
+    return resolvedExplicit.slice(0, 5);
+  }
 
+  // Fallback when customSpotlightIds is undefined/null (not yet configured or query unavailable)
+  const spotlightIds = TOP_CREATORS_SPOTLIGHT.map((s) => s.creatorId);
   const resolved: Creator[] = [];
 
   for (const id of spotlightIds) {

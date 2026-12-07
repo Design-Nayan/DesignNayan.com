@@ -244,12 +244,18 @@ export function TopCreatorsPyramid({ creators, onSelectCreator }: TopCreatorsPyr
   };
 
   const handleNext = () => {
+    if (list.length === 0) return;
     handleCardClick((activeIdx + 1) % list.length);
   };
 
   const handlePrev = () => {
+    if (list.length === 0) return;
     handleCardClick((activeIdx - 1 + list.length) % list.length);
   };
+
+  if (list.length === 0) {
+    return null;
+  }
 
   // Touch swipe handling for mobile gestures
   const handleTouchStart = (e: React.TouchEvent) => {

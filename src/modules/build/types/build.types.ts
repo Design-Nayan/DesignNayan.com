@@ -12,12 +12,15 @@ export interface BuildServiceDetail {
   priceGuide: string;
   turnaround: string;
   popular?: boolean;
+  displayOrder?: number;
 }
 
 export interface MaterialCategory {
+  id?: string;
   category: string;
   brands: string[];
   desc: string;
   badge: string;
+  displayOrder?: number;
 }
 

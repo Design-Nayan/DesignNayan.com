@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef, useMemo } from "react";
+import React, { useState, useRef, useMemo, useCallback, useEffect } from "react";
 import Link from "next/link";
 import { 
   Search, 
@@ -18,66 +18,145 @@ import {
   Bath,
   Maximize2,
   MessageSquare,
-  X
+  X,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
 import { 
-  vacationHomesAndHotels, 
-  rentalPropertiesNearYou, 
   stayLocations, 
   StayProperty, 
   RentalProperty 
 } from "../data/stay.data";
 import { cn } from "@/lib/utils";
-import { getStayRentalsFromDB, getStayHotelsFromDB } from "@/lib/db-service";
+import { getStayRentalsFromDB, getStayHotelsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import { FullScreenImageViewer } from "@/components/common/FullScreenImageViewer";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
-export function StayView() {
+interface StayViewProps {
+  initialRentals?: ServerHydratedList<RentalProperty>;
+  initialHotels?: ServerHydratedList<StayProperty>;
+}
+
+export function StayView({ initialRentals, initialHotels }: StayViewProps = {}) {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedLocation, setSelectedLocation] = useState("All Locations");
 
   // Selected modals for active card preview
   const [selectedRental, setSelectedRental] = useState<RentalProperty | null>(null);
   const [selectedStay, setSelectedStay] = useState<StayProperty | null>(null);
-
-  const [rentalsList, setRentalsList] = useState<RentalProperty[]>(rentalPropertiesNearYou);
-  const [hotelsList, setHotelsList] = useState<StayProperty[]>(vacationHomesAndHotels);
+  const [viewerImage, setViewerImage] = useState<{ src: string; alt: string; caption?: string } | null>(null);
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
 
   React.useEffect(() => {
-    let isMounted = true;
-    const loadFromStorage = () => {
-      try {
-        const savedRentals = localStorage.getItem("dn_stay_rentals");
-        if (savedRentals) {
-          const parsed = JSON.parse(savedRentals);
-          if (Array.isArray(parsed)) setRentalsList(parsed);
-        }
-        const savedHotels = localStorage.getItem("dn_stay_hotels");
-        if (savedHotels) {
-          const parsed = JSON.parse(savedHotels);
-          if (Array.isArray(parsed)) setHotelsList(parsed);
-        }
-      } catch {}
-    };
-
-    loadFromStorage();
-    window.addEventListener("storage", loadFromStorage);
-
-    Promise.all([getStayRentalsFromDB(), getStayHotelsFromDB()]).then(([dbRentals, dbHotels]) => {
-      if (!isMounted) return;
-      if (dbRentals !== null) {
-        setRentalsList(dbRentals);
-        try { localStorage.setItem("dn_stay_rentals", JSON.stringify(dbRentals)); } catch {}
-      }
-      if (dbHotels !== null) {
-        setHotelsList(dbHotels);
-        try { localStorage.setItem("dn_stay_hotels", JSON.stringify(dbHotels)); } catch {}
-      }
-    });
-
-    return () => {
-      isMounted = false;
-      window.removeEventListener("storage", loadFromStorage);
-    };
+    return subscribeToContactWhatsapp(setWhatsappRaw);
   }, []);
+
+  const [rentalsList, setRentalsList] = useState<RentalProperty[]>(() =>
+    initialRentals?.status === "ready" ? initialRentals.items : []
+  );
+  const [hotelsList, setHotelsList] = useState<StayProperty[]>(() =>
+    initialHotels?.status === "ready" ? initialHotels.items : []
+  );
+  const [rentalsStatus, setRentalsStatus] = useState<CatalogLoadStatus>(() =>
+    initialRentals ? initialRentals.status : "loading"
+  );
+  const [hotelsStatus, setHotelsStatus] = useState<CatalogLoadStatus>(() =>
+    initialHotels ? initialHotels.status : "loading"
+  );
+  const rentalsStatusRef = useRef<CatalogLoadStatus>(rentalsStatus);
+  const hotelsStatusRef = useRef<CatalogLoadStatus>(hotelsStatus);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
+
+  useEffect(() => {
+    rentalsStatusRef.current = rentalsStatus;
+  }, [rentalsStatus]);
+
+  useEffect(() => {
+    hotelsStatusRef.current = hotelsStatus;
+  }, [hotelsStatus]);
+
+  useEffect(() => {
+    if (!initialRentals) return;
+    if (initialRentals.status === "ready") {
+      setRentalsList(initialRentals.items);
+      setRentalsStatus("ready");
+    } else if (rentalsStatusRef.current !== "ready") {
+      setRentalsStatus("error");
+    }
+  }, [initialRentals]);
+
+  useEffect(() => {
+    if (!initialHotels) return;
+    if (initialHotels.status === "ready") {
+      setHotelsList(initialHotels.items);
+      setHotelsStatus("ready");
+    } else if (hotelsStatusRef.current !== "ready") {
+      setHotelsStatus("error");
+    }
+  }, [initialHotels]);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setRentalsStatus("loading");
+      setHotelsStatus("loading");
+    }
+    Promise.all([getStayRentalsFromDB(), getStayHotelsFromDB()])
+      .then(([dbRentals, dbHotels]) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbRentals !== null) {
+          setRentalsList(dbRentals);
+          setRentalsStatus("ready");
+        } else if (!options?.background || rentalsStatusRef.current !== "ready") {
+          setRentalsStatus("error");
+        }
+        if (dbHotels !== null) {
+          setHotelsList(dbHotels);
+          setHotelsStatus("ready");
+        } else if (!options?.background || hotelsStatusRef.current !== "ready") {
+          setHotelsStatus("error");
+        }
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || rentalsStatusRef.current !== "ready") {
+          setRentalsStatus("error");
+        }
+        if (!options?.background || hotelsStatusRef.current !== "ready") {
+          setHotelsStatus("error");
+        }
+      });
+  }, []);
+
+  React.useEffect(() => {
+    if (!initialRentals || !initialHotels) {
+      fetchLatest({ background: false });
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialRentals, initialHotels, fetchLatest]);
 
   // Ensure horizontal containers always start at the first card on load or updates
   React.useEffect(() => {
@@ -345,6 +424,24 @@ export function StayView() {
 
       {/* 2. Top Section: Rented Houses Near You */}
       <section className="py-10 sm:py-16 px-4 sm:px-6 max-w-7xl mx-auto space-y-6 sm:space-y-8">
+        {(rentalsStatus === "error" || hotelsStatus === "error") && (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-4 sm:p-5 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-center sm:text-left">
+              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
+              <p className="text-xs sm:text-sm font-semibold text-neutral-900">
+                Unable to load some live property listings right now.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
         <div className="flex items-end justify-between gap-4">
           <div>
             <span className="text-[10px] sm:text-[11px] font-bold tracking-[0.2em] text-rose-600 uppercase block mb-1.5 font-mono">
@@ -648,18 +745,46 @@ export function StayView() {
               onTouchMove={(e) => e.stopPropagation()}
               className="overflow-y-auto overscroll-contain flex-1 min-h-0 p-4 sm:p-6 space-y-4"
             >
-              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden">
-                <img
-                  src={selectedRental.image}
-                  alt={selectedRental.title}
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute top-3 left-3 sm:top-4 sm:left-4">
+              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden group">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setViewerImage({
+                      src: selectedRental.image,
+                      alt: selectedRental.title,
+                      caption: `${selectedRental.title} • ${selectedRental.locality}`,
+                    })
+                  }
+                  aria-label={`View ${selectedRental.title} full screen`}
+                  className="block w-full h-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                >
+                  <img
+                    src={selectedRental.image}
+                    alt={selectedRental.title}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <div className="absolute top-3 left-3 sm:top-4 sm:left-4 pointer-events-none">
                   <span className="px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-md bg-rose-600 text-[9px] sm:text-xs font-bold tracking-wider text-white uppercase font-mono shadow-sm">
                     {selectedRental.propertyType}
                   </span>
                 </div>
-                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setViewerImage({
+                      src: selectedRental.image,
+                      alt: selectedRental.title,
+                      caption: `${selectedRental.title} • ${selectedRental.locality}`,
+                    })
+                  }
+                  aria-label={`Expand ${selectedRental.title} photo`}
+                  title="View full screen"
+                  className="absolute top-3 right-3 sm:top-4 sm:right-4 z-10 w-8 h-8 rounded-full bg-neutral-950/75 hover:bg-neutral-950 text-white backdrop-blur-md flex items-center justify-center border border-white/20 shadow-md cursor-pointer transition-colors"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white pointer-events-none">
                   <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-[10px] sm:text-xs text-white font-medium mb-1.5 shadow-2xs">
                     <MapPin className="w-3 h-3 text-white shrink-0" />
                     <span>{selectedRental.locality}</span>
@@ -711,9 +836,10 @@ export function StayView() {
 
             <div className="p-3 sm:p-4 border-t border-neutral-200/80 bg-neutral-50 flex flex-row items-center gap-2 sm:gap-3 shrink-0">
               <a
-                href={`https://wa.me/918472934031?text=${encodeURIComponent(
+                href={formatWhatsAppUrl(
+                  whatsappRaw,
                   `Hi Design Nayan Stay! I am interested in visiting *${selectedRental.title}* in ${selectedRental.locality} (Rent: ₹${selectedRental.monthlyRent.toLocaleString()}/mo). Please share available visiting slots.`
-                )}`}
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex-1 py-2.5 sm:py-3 px-2 sm:px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all text-center whitespace-nowrap"
@@ -771,18 +897,46 @@ export function StayView() {
               onTouchMove={(e) => e.stopPropagation()}
               className="overflow-y-auto overscroll-contain flex-1 min-h-0 p-4 sm:p-6 space-y-4"
             >
-              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden">
-                <img
-                  src={selectedStay.image}
-                  alt={selectedStay.title}
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute top-3 left-3 sm:top-4 sm:left-4">
+              <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden group">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setViewerImage({
+                      src: selectedStay.image,
+                      alt: selectedStay.title,
+                      caption: `${selectedStay.title} • ${selectedStay.location}`,
+                    })
+                  }
+                  aria-label={`View ${selectedStay.title} full screen`}
+                  className="block w-full h-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                >
+                  <img
+                    src={selectedStay.image}
+                    alt={selectedStay.title}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+                <div className="absolute top-3 left-3 sm:top-4 sm:left-4 pointer-events-none">
                   <span className="px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-md bg-neutral-950/80 backdrop-blur-md text-[9px] sm:text-xs font-bold tracking-wider text-white uppercase font-mono shadow-sm">
                     {selectedStay.category}
                   </span>
                 </div>
-                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setViewerImage({
+                      src: selectedStay.image,
+                      alt: selectedStay.title,
+                      caption: `${selectedStay.title} • ${selectedStay.location}`,
+                    })
+                  }
+                  aria-label={`Expand ${selectedStay.title} photo`}
+                  title="View full screen"
+                  className="absolute top-3 right-3 sm:top-4 sm:right-4 z-10 w-8 h-8 rounded-full bg-neutral-950/75 hover:bg-neutral-950 text-white backdrop-blur-md flex items-center justify-center border border-white/20 shadow-md cursor-pointer transition-colors"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+                <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white pointer-events-none">
                   <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-[10px] sm:text-xs text-white font-medium mb-1.5 shadow-2xs">
                     <MapPin className="w-3 h-3 text-white shrink-0" />
                     <span>{selectedStay.location}</span>
@@ -837,9 +991,10 @@ export function StayView() {
 
             <div className="p-3 sm:p-4 border-t border-neutral-200/80 bg-neutral-50 flex flex-row items-center gap-2 sm:gap-3 shrink-0">
               <a
-                href={`https://wa.me/918472934031?text=${encodeURIComponent(
+                href={formatWhatsAppUrl(
+                  whatsappRaw,
                   `Hi Design Nayan Stay! I am interested in booking *${selectedStay.title}* in ${selectedStay.city} (Starting ₹${selectedStay.pricePerNight.toLocaleString()}/night). Please share availability.`
-                )}`}
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="flex-1 py-2.5 sm:py-3 px-2 sm:px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all text-center whitespace-nowrap"
@@ -860,6 +1015,14 @@ export function StayView() {
           </div>
         </div>
       )}
+
+      <FullScreenImageViewer
+        isOpen={Boolean(viewerImage)}
+        onClose={() => setViewerImage(null)}
+        src={viewerImage?.src}
+        alt={viewerImage?.alt}
+        caption={viewerImage?.caption}
+      />
 
     </div>
   );

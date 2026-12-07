@@ -6,6 +6,7 @@ import { ArrowRight, Phone, Mail, MapPin, MessageSquare } from "lucide-react";
 import { initialContactData } from "@/modules/contact/data/contact.data";
 import { ContactDetailsData } from "@/modules/contact/types/contact.types";
 import { getSiteSettingsFromDB } from "@/lib/db-service";
+import { formatWhatsAppUrl } from "@/lib/whatsapp";
 
 export function ContactCTASplit() {
   const [contact, setContact] = useState<ContactDetailsData>(initialContactData);
@@ -64,7 +65,7 @@ export function ContactCTASplit() {
                   <ArrowRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 </Link>
                 <a
-                  href={contact.whatsapp}
+                  href={formatWhatsAppUrl(contact.whatsapp || contact.phone)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1 sm:gap-2 px-3.5 sm:px-6 py-2.5 sm:py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[10px] sm:text-xs uppercase tracking-wider transition-all shadow-md active:scale-95 whitespace-nowrap shrink-0"
@@ -116,7 +117,7 @@ export function ContactCTASplit() {
                   Call / WhatsApp
                 </div>
                 <a
-                  href={contact.whatsapp}
+                  href={formatWhatsAppUrl(contact.whatsapp || contact.phone)}
                   className="text-base sm:text-lg font-bold text-white hover:text-rose-400 transition-colors"
                 >
                   {contact.phoneDisplay || contact.phone}

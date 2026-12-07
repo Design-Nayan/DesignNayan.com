@@ -7,9 +7,13 @@ import {
   MapPin, 
   CheckCircle2, 
   ArrowRight, 
-  MessageSquare 
+  MessageSquare,
+  Maximize2
 } from "lucide-react";
 import { ProjectItem } from "../types/projects.types";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import { FullScreenImageViewer, ViewerImageItem } from "@/components/common/FullScreenImageViewer";
 
 interface ProjectModalProps {
   project: ProjectItem | null;
@@ -18,6 +22,12 @@ interface ProjectModalProps {
 
 export function ProjectModal({ project, onClose }: ProjectModalProps) {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+
+  React.useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
+  }, []);
 
   // Close on Escape key and prevent background scroll while open
   React.useEffect(() => {
@@ -42,6 +52,17 @@ export function ProjectModal({ project, onClose }: ProjectModalProps) {
   if (!project) return null;
 
   const currentHero = selectedImage || project.image;
+  const uniqueGallery: string[] = [];
+  if (project.image) uniqueGallery.push(project.image);
+  for (const imgUrl of project.gallery || []) {
+    if (imgUrl && !uniqueGallery.includes(imgUrl)) uniqueGallery.push(imgUrl);
+  }
+  const viewerImages: ViewerImageItem[] = uniqueGallery.map((url, idx) => ({
+    src: url,
+    alt: idx === 0 ? project.title : `${project.title} — View ${idx + 1}`,
+    caption: `${project.title} • ${project.location}`,
+  }));
+  const viewerStartIndex = Math.max(0, uniqueGallery.indexOf(currentHero));
 
   return (
     <div
@@ -74,18 +95,34 @@ export function ProjectModal({ project, onClose }: ProjectModalProps) {
         >
           
           {/* Project Hero Image */}
-          <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden -mt-1 sm:mt-0">
-            <img
-              src={currentHero}
-              alt={project.title}
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute top-3 left-3 sm:top-4 sm:left-4">
+          <div className="relative aspect-[16/10] sm:aspect-[16/9] w-full bg-neutral-900 rounded-xl sm:rounded-2xl overflow-hidden -mt-1 sm:mt-0 group">
+            <button
+              type="button"
+              onClick={() => setViewerOpen(true)}
+              aria-label={`View ${project.title} full screen`}
+              className="block w-full h-full cursor-zoom-in focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+            >
+              <img
+                src={currentHero}
+                alt={project.title}
+                className="w-full h-full object-cover"
+              />
+            </button>
+            <div className="absolute top-3 left-3 sm:top-4 sm:left-4 pointer-events-none">
               <span className="px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-md bg-neutral-950/80 backdrop-blur-md text-[9px] sm:text-xs font-bold tracking-wider text-white uppercase font-mono shadow-sm">
                 {project.categoryTag}
               </span>
             </div>
-            <div className="absolute bottom-2 left-2 right-2 sm:bottom-4 sm:left-4 sm:right-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white">
+            <button
+              type="button"
+              onClick={() => setViewerOpen(true)}
+              aria-label={`Expand ${project.title} image`}
+              title="View full screen"
+              className="absolute bottom-3 right-3 sm:bottom-4 sm:right-4 z-10 w-8 h-8 rounded-full bg-neutral-950/75 hover:bg-neutral-950 text-white backdrop-blur-md flex items-center justify-center border border-white/20 shadow-md cursor-pointer transition-colors"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+            <div className="absolute bottom-2 left-2 right-12 sm:bottom-4 sm:left-4 sm:right-14 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 sm:p-4 rounded-xl text-white pointer-events-none">
               <div className="flex items-center gap-1 text-[10px] sm:text-xs text-rose-400 font-semibold mb-0.5">
                 <MapPin className="w-3 h-3 text-rose-500 shrink-0" />
                 <span>{project.location}</span>
@@ -95,6 +132,13 @@ export function ProjectModal({ project, onClose }: ProjectModalProps) {
               </h2>
             </div>
           </div>
+
+          <FullScreenImageViewer
+            isOpen={viewerOpen}
+            onClose={() => setViewerOpen(false)}
+            images={viewerImages}
+            initialIndex={viewerStartIndex}
+          />
 
           {/* Key Project Specs Pill Grid */}
           <div className="grid grid-cols-3 gap-2 sm:gap-3 bg-neutral-50 p-2.5 sm:p-3.5 rounded-xl border border-neutral-200/80 text-center">
@@ -162,9 +206,10 @@ export function ProjectModal({ project, onClose }: ProjectModalProps) {
           {/* Action Buttons */}
           <div className="pt-3 sm:pt-4 pb-1 sm:pb-0 border-t border-neutral-100 flex flex-row items-center gap-2 sm:gap-3">
             <a
-              href={`https://wa.me/918472934031?text=${encodeURIComponent(
+              href={formatWhatsAppUrl(
+                whatsappRaw,
                 `Hi Design Nayan! I was looking at your project *${project.title}* (${project.categoryTag} in ${project.location}) in your portfolio. I would like to discuss a similar project for my space.`
-              )}`}
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className="flex-1 py-3 px-2 sm:px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition-all text-center whitespace-nowrap"

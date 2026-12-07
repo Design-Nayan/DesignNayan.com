@@ -18,6 +18,7 @@ import {
   ChevronDown,
   Eye,
   EyeOff,
+  AlertCircle,
 } from "lucide-react";
 import {
   IncomeRecord,
@@ -28,20 +29,19 @@ import {
   DN_ADMIN_INCOME_KEY,
   DN_ADMIN_LOGS_KEY,
   DN_ADMIN_AUTH_KEY,
-  initialIncomeRecords,
-  initialAuditLogs,
   formatINR,
-  parseDateYMD,
   getFormattedDateTime,
-  getTimeRangeBounds,
-  dynamicMatch,
-  buildTransactionSearchString,
+  clearSensitiveAdminLocalStorage,
+  getPaymentMethodOptionsForRecord,
+  filterFinancialRecords,
 } from "../finances-shared";
 import {
   serverGetFinances,
   serverUpsertFinancialRecord,
   serverDeleteFinancialRecord,
 } from "@/lib/admin-actions";
+import { checkSessionAction } from "../actions";
+import { clearClientMemoryCache } from "@/lib/db-service";
 
 export default function AllTransactionsPage() {
   // Data states
@@ -59,59 +59,137 @@ export default function AllTransactionsPage() {
   const [editingIncome, setEditingIncome] = useState<IncomeRecord | null>(null);
   const [viewingDetail, setViewingDetail] = useState<IncomeRecord | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastType, setToastType] = useState<"success" | "error">("success");
+  const [isMutating, setIsMutating] = useState<boolean>(false);
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, type: "success" | "error" = "success") => {
+    setToastType(type);
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3000);
+    setTimeout(() => setToastMessage(null), type === "error" ? 5000 : 3000);
   };
 
-  // Load data from localStorage + live Supabase DB
+  // Load data from live Supabase DB only AFTER server confirms authentication (`SEC-3.3-02`)
+  // Never hydrate sensitive financial records or audit logs from localStorage before server verification.
   useEffect(() => {
     let isMounted = true;
-    const loadFinances = () => {
+    let isServerAuthConfirmed = false;
+
+    const purgeAndRedirect = () => {
+      clearSensitiveAdminLocalStorage();
+      clearClientMemoryCache();
+      if (isMounted) {
+        setIncomeRecords([]);
+        setAuditLogs([]);
+        setViewingDetail(null);
+        setEditingIncome(null);
+        setIncomeModalOpen(false);
+      }
+      window.location.replace("/");
+    };
+
+    const syncFinancesFromServer = () => {
+      serverGetFinances()
+        .then((financeDB) => {
+          if (!isMounted) return;
+          if (!financeDB) {
+            return;
+          }
+          isServerAuthConfirmed = true;
+          if (financeDB.records) {
+            setIncomeRecords(financeDB.records);
+            try {
+              localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(financeDB.records));
+            } catch {}
+          }
+          if (financeDB.logs) {
+            setAuditLogs(financeDB.logs);
+            try {
+              localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(financeDB.logs));
+            } catch {}
+          }
+        })
+        .catch((err) => {
+          console.error("Error syncing finances from DB:", err);
+          if (String(err?.message || "").toLowerCase().includes("unauthorized")) {
+            purgeAndRedirect();
+          }
+        });
+    };
+
+    const handleStorageSync = () => {
+      // Only allow cross-tab localStorage sync after server authentication has been confirmed in this mount
+      if (!isServerAuthConfirmed) return;
       try {
         const storedIncome = localStorage.getItem(DN_ADMIN_INCOME_KEY);
         if (storedIncome) {
           const parsed = JSON.parse(storedIncome);
           if (Array.isArray(parsed)) setIncomeRecords(parsed);
+        } else {
+          setIncomeRecords([]);
         }
 
         const storedLogs = localStorage.getItem(DN_ADMIN_LOGS_KEY);
         if (storedLogs) {
           const parsedLogs = JSON.parse(storedLogs);
           if (Array.isArray(parsedLogs)) setAuditLogs(parsedLogs);
+        } else {
+          setAuditLogs([]);
         }
       } catch {}
     };
 
-    loadFinances();
+    const handlePageShow = async (event: PageTransitionEvent) => {
+      const navEntries =
+        typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+          ? (performance.getEntriesByType("navigation") as PerformanceNavigationTiming[])
+          : [];
+      const isBackForward =
+        event.persisted || (navEntries.length > 0 && navEntries[0].type === "back_forward");
+      if (!isBackForward) return;
 
-    serverGetFinances()
-      .then((financeDB) => {
-        if (!isMounted || !financeDB) return;
-        if (financeDB.records) {
-          setIncomeRecords(financeDB.records);
-          try {
-            localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(financeDB.records));
-          } catch {}
+      isServerAuthConfirmed = false;
+      setIncomeRecords([]);
+      setAuditLogs([]);
+      try {
+        const session = await checkSessionAction();
+        if (!isMounted) return;
+        if (!session.authenticated) {
+          purgeAndRedirect();
+          return;
         }
-        if (financeDB.logs) {
-          setAuditLogs(financeDB.logs);
-          try {
-            localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(financeDB.logs));
-          } catch {}
-        }
-      })
-      .catch((err) => console.error("Error syncing finances from DB:", err));
+        syncFinancesFromServer();
+      } catch {
+        if (isMounted) purgeAndRedirect();
+      }
+    };
 
-    window.addEventListener("storage", loadFinances);
+    const handleVisibilityChange = async () => {
+      if (document.visibilityState !== "visible") return;
+      try {
+        const session = await checkSessionAction();
+        if (!isMounted) return;
+        if (!session.authenticated) {
+          purgeAndRedirect();
+        }
+      } catch {
+        if (isMounted) purgeAndRedirect();
+      }
+    };
+
+    syncFinancesFromServer();
+
+    window.addEventListener("storage", handleStorageSync);
+    window.addEventListener("pageshow", handlePageShow);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       isMounted = false;
-      window.removeEventListener("storage", loadFinances);
+      window.removeEventListener("storage", handleStorageSync);
+      window.removeEventListener("pageshow", handlePageShow);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 
-  // Synchronized Filter Logic (Dynamic search with category and time filter support)
+  // Synchronized Filter Logic (Shared with /admin Finance tab)
   const {
     filteredTransactions,
     totalReceived,
@@ -119,63 +197,39 @@ export default function AllTransactionsPage() {
     totalContractValue,
     activeTimeLabel,
   } = useMemo(() => {
-    const { rangeStart, rangeEnd, timeLabel } = getTimeRangeBounds(timeFilter);
-    const hasSearchQuery = searchQuery.trim().length > 0;
-
-    // Filter by Time Range & Category (with dynamic search expansion)
-    const inScope = incomeRecords.filter((item) => {
-      // 1. Category check
-      const inCat = categoryFilter === "ALL" || item.category === categoryFilter;
-      if (!inCat) return false;
-
-      // 2. If actively searching, check dynamic match across all transactions
-      // so searching client name, notes, amounts, or phone finds the record immediately
-      if (hasSearchQuery) {
-        const targetContent = buildTransactionSearchString(item);
-        if (dynamicMatch(searchQuery, targetContent)) {
-          return true;
-        }
-      }
-
-      // 3. Standard time range boundary
-      if (timeFilter === "all_time") return true;
-      const itemDate = parseDateYMD(item.date);
-      return itemDate >= rangeStart && itemDate <= rangeEnd;
+    return filterFinancialRecords(incomeRecords, {
+      timeFilter,
+      categoryFilter,
+      paymentFilter,
+      searchQuery,
     });
-
-    // Filter by Payment Status & Dynamic Search
-    const matches = inScope.filter((item) => {
-      let inPayment = true;
-      if (paymentFilter === "PAID") {
-        inPayment = item.paymentStatus === "PAID" || (item.pendingAmount || 0) === 0;
-      } else if (paymentFilter === "PENDING_ONLY") {
-        inPayment = (item.pendingAmount || 0) > 0 || item.paymentStatus === "PARTIAL" || item.paymentStatus === "PENDING";
-      }
-
-      // Dynamic search matching (fuzzy, partial words, currency aliases, typos)
-      const targetContent = buildTransactionSearchString(item);
-      const inSearch = dynamicMatch(searchQuery, targetContent);
-
-      return inPayment && inSearch;
-    });
-
-    return {
-      filteredTransactions: matches,
-      totalReceived: matches.reduce((sum, item) => sum + item.amount, 0),
-      totalPending: matches.reduce((sum, item) => sum + (item.pendingAmount || 0), 0),
-      totalContractValue: matches.reduce((sum, item) => sum + (item.totalAmount || item.amount), 0),
-      activeTimeLabel: hasSearchQuery ? "Search Results" : timeLabel,
-    };
   }, [incomeRecords, timeFilter, categoryFilter, paymentFilter, searchQuery]);
 
-  // Handle Save / Edit Transaction
-  const handleSaveIncome = (e: React.FormEvent<HTMLFormElement>) => {
+  // Handle Save / Edit Transaction (`SEC-3.3-04`: await server persistence & verify res.ok before mutating UI state)
+  const handleSaveIncome = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
-    const receivedAmount = parseFloat(formData.get("amount") as string) || 0;
-    const totalContractValue = parseFloat(formData.get("totalAmount") as string) || receivedAmount;
+    const rawAmountStr = String(formData.get("amount") ?? "").trim();
+    const rawTotalStr = String(formData.get("totalAmount") ?? "").trim();
+    const receivedAmount = Number(rawAmountStr);
+    const totalContractValue = rawTotalStr !== "" ? Number(rawTotalStr) : receivedAmount;
+
+    if (!Number.isFinite(receivedAmount) || receivedAmount < 0) {
+      showToast("Received amount must be a valid non-negative number.", "error");
+      return;
+    }
+    if (!Number.isFinite(totalContractValue) || totalContractValue < 0) {
+      showToast("Total deal value must be a valid non-negative number.", "error");
+      return;
+    }
+    if (totalContractValue < receivedAmount) {
+      showToast("Total deal value cannot be lower than the received amount.", "error");
+      return;
+    }
+
     const pendingAmount = Math.max(0, totalContractValue - receivedAmount);
 
     let paymentStatus: "PAID" | "PARTIAL" | "PENDING" = "PAID";
@@ -198,102 +252,142 @@ export default function AllTransactionsPage() {
     const timestamp = getFormattedDateTime();
     const isoDate = new Date().toISOString();
 
-    if (editingIncome) {
-      const updatedRecord: IncomeRecord = {
-        ...editingIncome,
-        amount: receivedAmount,
-        totalAmount: totalContractValue,
-        pendingAmount,
-        paymentStatus,
-        dueDate,
-        category,
-        clientName,
-        clientPhone,
-        projectDetails,
-        date,
-        paymentMethod,
-      };
-      const updated = incomeRecords.map((r) =>
-        r.id === editingIncome.id ? updatedRecord : r
-      );
-      setIncomeRecords(updated);
-      try {
-        localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
-      } catch {}
+    setIsMutating(true);
+    try {
+      if (editingIncome) {
+        const updatedRecord: IncomeRecord = {
+          ...editingIncome,
+          amount: receivedAmount,
+          totalAmount: totalContractValue,
+          pendingAmount,
+          paymentStatus,
+          dueDate,
+          category,
+          clientName,
+          clientPhone,
+          projectDetails,
+          date,
+          paymentMethod,
+        };
 
-      const newLog: IncomeAuditLog = {
-        id: `log_${Date.now()}`,
-        action: "EDITED",
-        description: `Updated ${clientName} (${category}): ${formatINR(receivedAmount)} collected, ${formatINR(pendingAmount)} pending`,
-        timestamp,
-        isoDate,
-      };
-      const updatedLogs = [newLog, ...auditLogs];
-      setAuditLogs(updatedLogs);
-      try {
-        localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
-      } catch {}
+        const newLog: IncomeAuditLog = {
+          id: `log_${Date.now()}`,
+          action: "EDITED",
+          description: `Updated ${clientName} (${category}): ${formatINR(receivedAmount)} collected, ${formatINR(pendingAmount)} pending`,
+          timestamp,
+          isoDate,
+        };
 
-      serverUpsertFinancialRecord(updatedRecord, newLog).catch((err) =>
-        console.error("Error saving transaction to DB:", err)
-      );
-      window.dispatchEvent(new Event("storage"));
-      showToast(`Updated transaction for ${clientName}`);
-    } else {
-      const newRec: IncomeRecord = {
-        id: `inc_${Date.now()}`,
-        amount: receivedAmount,
-        totalAmount: totalContractValue,
-        pendingAmount,
-        paymentStatus,
-        dueDate,
-        category,
-        clientName,
-        clientPhone,
-        projectDetails,
-        date,
-        paymentMethod,
-        createdAt: isoDate,
-      };
-      const updated = [newRec, ...incomeRecords];
-      setIncomeRecords(updated);
-      try {
-        localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
-      } catch {}
+        const res = await serverUpsertFinancialRecord(updatedRecord, newLog);
+        if (!res.ok) {
+          if (String(res.error || "").toLowerCase().includes("unauthorized")) {
+            clearSensitiveAdminLocalStorage();
+            clearClientMemoryCache();
+            setIncomeRecords([]);
+            setAuditLogs([]);
+            setViewingDetail(null);
+            setEditingIncome(null);
+            setIncomeModalOpen(false);
+            window.location.replace("/");
+            return;
+          }
+          showToast(res.error || "Failed to update transaction in database.", "error");
+          return;
+        }
 
-      const newLog: IncomeAuditLog = {
-        id: `log_${Date.now()}`,
-        action: "ADDED",
-        description: `Added ${formatINR(receivedAmount)} (${pendingAmount > 0 ? `${formatINR(pendingAmount)} Pending` : "Fully Paid"}) for ${category} (Client: ${clientName})`,
-        timestamp,
-        isoDate,
-      };
-      const updatedLogs = [newLog, ...auditLogs];
-      setAuditLogs(updatedLogs);
-      try {
-        localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
-      } catch {}
+        const updated = incomeRecords.map((r) =>
+          r.id === editingIncome.id ? updatedRecord : r
+        );
+        const updatedLogs = [newLog, ...auditLogs];
+        setIncomeRecords(updated);
+        setAuditLogs(updatedLogs);
+        try {
+          localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
+          localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
 
-      serverUpsertFinancialRecord(newRec, newLog).catch((err) =>
-        console.error("Error creating transaction in DB:", err)
-      );
-      window.dispatchEvent(new Event("storage"));
-      showToast(`Logged transaction for ${clientName}`);
+        if (viewingDetail?.id === editingIncome.id) {
+          setViewingDetail(updatedRecord);
+        }
+        showToast(`Updated transaction for ${clientName}`);
+      } else {
+        const newRec: IncomeRecord = {
+          id: `inc_${Date.now()}`,
+          amount: receivedAmount,
+          totalAmount: totalContractValue,
+          pendingAmount,
+          paymentStatus,
+          dueDate,
+          category,
+          clientName,
+          clientPhone,
+          projectDetails,
+          date,
+          paymentMethod,
+          createdAt: isoDate,
+        };
+
+        const newLog: IncomeAuditLog = {
+          id: `log_${Date.now()}`,
+          action: "ADDED",
+          description: `Added ${formatINR(receivedAmount)} (${pendingAmount > 0 ? `${formatINR(pendingAmount)} Pending` : "Fully Paid"}) for ${category} (Client: ${clientName})`,
+          timestamp,
+          isoDate,
+        };
+
+        const res = await serverUpsertFinancialRecord(newRec, newLog);
+        if (!res.ok) {
+          if (String(res.error || "").toLowerCase().includes("unauthorized")) {
+            clearSensitiveAdminLocalStorage();
+            clearClientMemoryCache();
+            setIncomeRecords([]);
+            setAuditLogs([]);
+            setViewingDetail(null);
+            setEditingIncome(null);
+            setIncomeModalOpen(false);
+            window.location.replace("/");
+            return;
+          }
+          showToast(res.error || "Failed to record transaction in database.", "error");
+          return;
+        }
+
+        const updated = [newRec, ...incomeRecords];
+        const updatedLogs = [newLog, ...auditLogs];
+        setIncomeRecords(updated);
+        setAuditLogs(updatedLogs);
+        try {
+          localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
+          localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
+
+        showToast(`Logged transaction for ${clientName}`);
+      }
+
+      setIncomeModalOpen(false);
+      setEditingIncome(null);
+    } catch (err) {
+      console.error("Error saving transaction to DB:", err);
+      if (String((err as any)?.message || "").toLowerCase().includes("unauthorized")) {
+        clearSensitiveAdminLocalStorage();
+        clearClientMemoryCache();
+        setIncomeRecords([]);
+        setAuditLogs([]);
+        window.location.replace("/");
+        return;
+      }
+      showToast(err instanceof Error ? err.message : "Failed to save transaction.", "error");
+    } finally {
+      setIsMutating(false);
     }
-
-    setIncomeModalOpen(false);
-    setEditingIncome(null);
   };
 
-  // Handle Delete
-  const handleDeleteIncome = (record: IncomeRecord) => {
+  // Handle Delete (`SEC-3.3-04`: await server persistence & verify res.ok before removing from UI state)
+  const handleDeleteIncome = async (record: IncomeRecord) => {
+    if (isMutating) return;
     if (confirm(`Delete transaction of ${formatINR(record.amount)} from ${record.clientName}?`)) {
-      const updated = incomeRecords.filter((r) => r.id !== record.id);
-      setIncomeRecords(updated);
-      try {
-        localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
-      } catch {}
-
       const timestamp = getFormattedDateTime();
       const isoDate = new Date().toISOString();
       const newLog: IncomeAuditLog = {
@@ -303,21 +397,52 @@ export default function AllTransactionsPage() {
         timestamp,
         isoDate,
       };
-      const updatedLogs = [newLog, ...auditLogs];
-      setAuditLogs(updatedLogs);
+
+      setIsMutating(true);
       try {
-        localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
-      } catch {}
+        const res = await serverDeleteFinancialRecord(record.id, newLog);
+        if (!res.ok) {
+          if (String(res.error || "").toLowerCase().includes("unauthorized")) {
+            clearSensitiveAdminLocalStorage();
+            clearClientMemoryCache();
+            setIncomeRecords([]);
+            setAuditLogs([]);
+            setViewingDetail(null);
+            window.location.replace("/");
+            return;
+          }
+          showToast(res.error || "Failed to delete transaction from database.", "error");
+          return;
+        }
 
-      serverDeleteFinancialRecord(record.id, newLog).catch((err) =>
-        console.error("Error deleting transaction from DB:", err)
-      );
-      window.dispatchEvent(new Event("storage"));
+        const updated = incomeRecords.filter((r) => r.id !== record.id);
+        const updatedLogs = [newLog, ...auditLogs];
+        setIncomeRecords(updated);
+        setAuditLogs(updatedLogs);
+        try {
+          localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
+          localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
 
-      if (viewingDetail?.id === record.id) {
-        setViewingDetail(null);
+        if (viewingDetail?.id === record.id) {
+          setViewingDetail(null);
+        }
+        showToast(`Deleted transaction for ${record.clientName}`);
+      } catch (err) {
+        console.error("Error deleting transaction from DB:", err);
+        if (String((err as any)?.message || "").toLowerCase().includes("unauthorized")) {
+          clearSensitiveAdminLocalStorage();
+          clearClientMemoryCache();
+          setIncomeRecords([]);
+          setAuditLogs([]);
+          window.location.replace("/");
+          return;
+        }
+        showToast(err instanceof Error ? err.message : "Failed to delete transaction.", "error");
+      } finally {
+        setIsMutating(false);
       }
-      showToast(`Deleted transaction for ${record.clientName}`);
     }
   };
 
@@ -325,8 +450,16 @@ export default function AllTransactionsPage() {
     <div className="min-h-screen bg-[#faf9f6] text-stone-900 font-sans selection:bg-stone-200 selection:text-stone-900 antialiased">
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-stone-900 text-white text-xs font-semibold px-4 py-2.5 rounded-full shadow-lg animate-in slide-in-from-bottom duration-200 flex items-center gap-2">
-          <Check className="w-3.5 h-3.5 text-emerald-400" />
+        <div
+          className={`fixed bottom-6 right-6 z-50 text-white text-xs font-semibold px-4 py-2.5 rounded-full shadow-lg animate-in slide-in-from-bottom duration-200 flex items-center gap-2 ${
+            toastType === "error" ? "bg-rose-600" : "bg-stone-900"
+          }`}
+        >
+          {toastType === "error" ? (
+            <AlertCircle className="w-3.5 h-3.5 text-white shrink-0" />
+          ) : (
+            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          )}
           <span>{toastMessage}</span>
         </div>
       )}
@@ -612,11 +745,12 @@ export default function AllTransactionsPage() {
                       >
                         <button
                           type="button"
+                          disabled={isMutating}
                           onClick={() => {
                             setEditingIncome(rec);
                             setIncomeModalOpen(true);
                           }}
-                          className="px-3.5 py-1.5 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700 hover:text-stone-900 text-xs font-semibold flex items-center gap-1.5 transition-all shadow-2xs border border-stone-200/60 cursor-pointer active:scale-95"
+                          className="px-3.5 py-1.5 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700 hover:text-stone-900 text-xs font-semibold flex items-center gap-1.5 transition-all shadow-2xs border border-stone-200/60 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
                           title="Edit transaction"
                         >
                           <Pencil className="w-3.5 h-3.5 text-stone-500" />
@@ -624,8 +758,9 @@ export default function AllTransactionsPage() {
                         </button>
                         <button
                           type="button"
+                          disabled={isMutating}
                           onClick={() => handleDeleteIncome(rec)}
-                          className="px-3.5 py-1.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-800 text-xs font-semibold flex items-center gap-1.5 transition-all shadow-2xs border border-rose-200/60 cursor-pointer active:scale-95"
+                          className="px-3.5 py-1.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-800 text-xs font-semibold flex items-center gap-1.5 transition-all shadow-2xs border border-rose-200/60 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
                           title="Delete transaction"
                         >
                           <Trash2 className="w-3.5 h-3.5 text-rose-500" />
@@ -762,20 +897,22 @@ export default function AllTransactionsPage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={isMutating}
                   onClick={() => {
                     const rec = viewingDetail;
                     setViewingDetail(null);
                     setEditingIncome(rec);
                     setIncomeModalOpen(true);
                   }}
-                  className="px-3.5 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 text-xs font-semibold transition-colors cursor-pointer"
+                  className="px-3.5 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Edit
                 </button>
                 <button
                   type="button"
+                  disabled={isMutating}
                   onClick={() => handleDeleteIncome(viewingDetail)}
-                  className="px-3.5 py-2 rounded-xl hover:bg-rose-50 text-rose-600 text-xs font-semibold transition-colors cursor-pointer"
+                  className="px-3.5 py-2 rounded-xl hover:bg-rose-50 text-rose-600 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Delete
                 </button>
@@ -822,7 +959,9 @@ export default function AllTransactionsPage() {
                   <input
                     type="number"
                     name="amount"
-                    defaultValue={editingIncome?.amount || ""}
+                    min="0"
+                    step="any"
+                    defaultValue={editingIncome?.amount ?? ""}
                     placeholder="e.g. 100000"
                     required
                     className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50 border border-stone-200/80 text-stone-900 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:border-stone-400"
@@ -837,7 +976,9 @@ export default function AllTransactionsPage() {
                   <input
                     type="number"
                     name="totalAmount"
-                    defaultValue={editingIncome?.totalAmount || editingIncome?.amount || ""}
+                    min="0"
+                    step="any"
+                    defaultValue={editingIncome?.totalAmount ?? editingIncome?.amount ?? ""}
                     placeholder="e.g. 150000"
                     className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50 border border-stone-200/80 text-stone-900 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:border-stone-400"
                   />
@@ -921,12 +1062,11 @@ export default function AllTransactionsPage() {
                   defaultValue={editingIncome?.paymentMethod || "Bank Transfer"}
                   className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50 border border-stone-200/80 text-stone-900 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:border-stone-400"
                 >
-                  <option value="Bank Transfer">Bank Transfer (NEFT/RTGS)</option>
-                  <option value="UPI / IMPS">UPI / IMPS</option>
-                  <option value="Cheque">Cheque</option>
-                  <option value="Cash">Cash</option>
-                  <option value="Card">Card</option>
-                  <option value="Other">Other</option>
+                  {getPaymentMethodOptionsForRecord(editingIncome?.paymentMethod).map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -945,16 +1085,24 @@ export default function AllTransactionsPage() {
               <div className="pt-3 border-t border-stone-100 flex items-center justify-end gap-2.5">
                 <button
                   type="button"
+                  disabled={isMutating}
                   onClick={() => setIncomeModalOpen(false)}
-                  className="px-4 py-2.5 rounded-2xl border border-stone-200 hover:bg-stone-50 text-stone-600 text-xs font-semibold transition-colors cursor-pointer"
+                  className="px-4 py-2.5 rounded-2xl border border-stone-200 hover:bg-stone-50 text-stone-600 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2.5 rounded-2xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold transition-colors cursor-pointer"
+                  disabled={isMutating}
+                  className="px-5 py-2.5 rounded-2xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {editingIncome ? "Update Transaction" : "Save Transaction"}
+                  {isMutating
+                    ? editingIncome
+                      ? "Updating..."
+                      : "Saving..."
+                    : editingIncome
+                    ? "Update Transaction"
+                    : "Save Transaction"}
                 </button>
               </div>
             </form>

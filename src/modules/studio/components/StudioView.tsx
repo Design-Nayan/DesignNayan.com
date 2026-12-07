@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useMemo, useEffect, useRef } from "react";
+import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { 
   Box, 
   Grid, 
@@ -30,12 +31,21 @@ import {
   ShieldCheck,
   ChevronLeft,
   ChevronRight,
-  ChevronDown
+  ChevronDown,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
 import dynamic from "next/dynamic";
-import { studioServicesData } from "../data/studio.data";
 import { StudioServiceDetail } from "../types/studio.types";
-import { getStudioServicesFromDB } from "@/lib/db-service";
+import { getStudioServicesFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
 const StudioInteractiveCanvas = dynamic(
   () => import("./StudioInteractiveCanvas").then((mod) => mod.StudioInteractiveCanvas),
@@ -117,37 +127,96 @@ const serviceKeywordsMap: Record<string, string[]> = {
   ]
 };
 
-export function StudioView() {
+interface StudioViewProps {
+  initialServices?: ServerHydratedList<StudioServiceDetail>;
+}
+
+export function StudioView({ initialServices }: StudioViewProps = {}) {
+  const searchParams = useSearchParams();
+  const targetServiceId = searchParams.get("service")?.trim() || "";
+
   const [searchQuery, setSearchQuery] = useState<string>("");
-  const [services, setServices] = useState<StudioServiceDetail[]>(studioServicesData);
+  const [services, setServices] = useState<StudioServiceDetail[]>(() =>
+    initialServices?.status === "ready" ? initialServices.items : []
+  );
+  const [status, setStatus] = useState<CatalogLoadStatus>(() =>
+    initialServices ? initialServices.status : "loading"
+  );
+  const [isServicesLoaded, setIsServicesLoaded] = useState<boolean>(() => Boolean(initialServices));
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+  const statusRef = useRef<CatalogLoadStatus>(status);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    const loadSaved = () => {
-      const saved = localStorage.getItem("dn_studio_services");
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setServices(parsed);
-          }
-        } catch {}
-      }
+    statusRef.current = status;
+    if (status !== "loading") setIsServicesLoaded(true);
+  }, [status]);
+
+  useEffect(() => {
+    if (!initialServices) return;
+    if (initialServices.status === "ready") {
+      setServices(initialServices.items);
+      setStatus("ready");
+      setIsServicesLoaded(true);
+    } else if (statusRef.current !== "ready") {
+      setStatus("error");
+      setIsServicesLoaded(true);
+    }
+  }, [initialServices]);
+
+  useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
+  }, []);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setStatus("loading");
+    }
+    getStudioServicesFromDB()
+      .then((dbServices) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbServices !== null) {
+          setServices(dbServices);
+          setStatus("ready");
+        } else if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+        setIsServicesLoaded(true);
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || statusRef.current !== "ready") {
+          setStatus("error");
+        }
+        setIsServicesLoaded(true);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!initialServices) {
+      fetchLatest({ background: false });
+    } else {
+      setIsServicesLoaded(true);
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
     };
 
-    loadSaved();
-
-    getStudioServicesFromDB().then((dbServices) => {
-      if (dbServices) {
-        setServices(dbServices);
-        try {
-          localStorage.setItem("dn_studio_services", JSON.stringify(dbServices));
-        } catch {}
-      }
-    });
-
-    window.addEventListener("storage", loadSaved);
-    return () => window.removeEventListener("storage", loadSaved);
-  }, []);
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialServices, fetchLatest]);
 
   // Ensure horizontal category tracks always start at the first card on load or when services update
   useEffect(() => {
@@ -155,6 +224,33 @@ export function StudioView() {
       if (el) el.scrollLeft = 0;
     });
   }, [services]);
+
+  // Handle deep-link navigation to a specific Studio service (?service=<id>)
+  useEffect(() => {
+    if (!isServicesLoaded || !targetServiceId) return;
+
+    const matchedService = services.find((s) => s.id === targetServiceId);
+    if (!matchedService) return;
+
+    const timer = window.setTimeout(() => {
+      const cardEl = document.getElementById(matchedService.id);
+      if (!cardEl) return;
+
+      const rect = cardEl.getBoundingClientRect();
+      const targetTop = Math.max(0, window.scrollY + rect.top - 104);
+      window.scrollTo({ top: targetTop, behavior: "smooth" });
+
+      const trackEl = scrollRefs.current[matchedService.category];
+      if (trackEl) {
+        const cardRect = cardEl.getBoundingClientRect();
+        const trackRect = trackEl.getBoundingClientRect();
+        const nextLeft = trackEl.scrollLeft + (cardRect.left - trackRect.left) - 16;
+        trackEl.scrollTo({ left: Math.max(0, nextLeft), behavior: "smooth" });
+      }
+    }, 60);
+
+    return () => window.clearTimeout(timer);
+  }, [isServicesLoaded, targetServiceId, services]);
 
   // ==========================================
   // 1. ROTATING TYPING ANIMATION (Smooth & Fluid)
@@ -406,7 +502,9 @@ export function StudioView() {
           </div>
 
           <p className="text-neutral-400 text-[11px] sm:text-sm md:text-base max-w-[280px] sm:max-w-md lg:max-w-lg mx-auto leading-snug sm:leading-relaxed font-normal">
-            Explore our 16 specialized disciplines across Architecture, Visual Identity, and Digital Engineering.
+            {status === "ready" && services.length > 0
+              ? `Explore our ${services.length} specialized disciplines across Architecture, Visual Identity, and Digital Engineering.`
+              : "Explore our specialized disciplines across Architecture, Visual Identity, and Digital Engineering."}
           </p>
 
           {/* Dynamic Search Box with Rotating Placeholder */}
@@ -464,19 +562,49 @@ export function StudioView() {
           </div>
         )}
 
-        {filteredServices.length === 0 && searchQuery ? (
+        {status === "loading" ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="rounded-2xl border border-neutral-200 bg-neutral-50 p-6 space-y-3 animate-pulse">
+                <div className="h-4 w-24 bg-neutral-200/80 rounded" />
+                <div className="h-5 w-2/3 bg-neutral-200/80 rounded" />
+                <div className="h-3 w-full bg-neutral-200/60 rounded" />
+              </div>
+            ))}
+          </div>
+        ) : status === "error" ? (
+          <div className="text-center py-16 sm:py-20 bg-neutral-50 rounded-2xl sm:rounded-3xl border border-neutral-200 space-y-4">
+            <AlertCircle className="w-9 h-9 text-rose-600 mx-auto" />
+            <h3 className="text-base sm:text-lg font-bold text-neutral-900">Unable to load studio services right now</h3>
+            <p className="text-xs sm:text-sm text-neutral-500 max-w-sm mx-auto">Please check your connection and try again.</p>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shadow-sm"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : isServicesLoaded && filteredServices.length === 0 ? (
           <div className="text-center py-16 sm:py-20 bg-neutral-50 rounded-2xl sm:rounded-3xl border border-neutral-200 space-y-4">
             <SlidersHorizontal className="w-9 h-9 sm:w-10 sm:h-10 text-neutral-400 mx-auto" />
-            <h3 className="text-base sm:text-lg font-bold text-neutral-900">No matching studio services found</h3>
+            <h3 className="text-base sm:text-lg font-bold text-neutral-900">
+              {searchQuery ? "No matching studio services found" : "No studio services currently listed"}
+            </h3>
             <p className="text-xs sm:text-sm text-neutral-500 max-w-sm mx-auto">
-              Try searching with terms like &quot;3D&quot;, &quot;Floor Plan&quot;, &quot;Logo&quot;, &quot;Interior&quot;, or &quot;Website&quot;.
+              {searchQuery
+                ? "Try searching with terms like \"3D\", \"Floor Plan\", \"Logo\", \"Interior\", or \"Website\"."
+                : "New studio services will appear here once published."}
             </p>
-            <button
-              onClick={() => setSearchQuery("")}
-              className="px-4 py-2 sm:px-5 sm:py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold uppercase tracking-wider cursor-pointer"
-            >
-              Show All Categories
-            </button>
+            {searchQuery && (
+              <button
+                onClick={() => setSearchQuery("")}
+                className="px-4 py-2 sm:px-5 sm:py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold uppercase tracking-wider cursor-pointer"
+              >
+                Show All Categories
+              </button>
+            )}
           </div>
         ) : (
           categorySectionsConfig.map((catConfig) => {
@@ -579,9 +707,10 @@ export function StudioView() {
                       {/* Card Footer: Quick Actions */}
                       <div className="p-2.5 sm:p-3 lg:p-3.5 bg-neutral-50/80 border-t border-neutral-100 grid grid-cols-2 gap-1.5 sm:gap-2">
                         <a
-                          href={`https://wa.me/918472934031?text=${encodeURIComponent(
+                          href={formatWhatsAppUrl(
+                            whatsappRaw,
                             `Hi Design Nayan Studio! I want to inquire about *${service.title}*.`
-                          )}`}
+                          )}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="py-1.5 sm:py-2 px-1.5 sm:px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[9.5px] sm:text-[10px] lg:text-[11px] uppercase tracking-wider transition-all flex items-center justify-center gap-1 shadow-xs active:scale-95 text-center"
@@ -700,7 +829,10 @@ export function StudioView() {
 
           <div className="relative z-10 flex flex-col sm:flex-row items-center gap-2.5 sm:gap-3 w-full lg:w-auto">
             <a
-              href="https://wa.me/918472934031?text=Hi%20Design%20Nayan%20Studio!%20I%20would%20like%20to%20book%20a%20design%20consultation%20for%20my%20project."
+              href={formatWhatsAppUrl(
+                whatsappRaw,
+                "Hi Design Nayan Studio! I would like to book a design consultation for my project."
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className="w-full sm:w-auto px-5 py-3 sm:px-6 sm:py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] sm:text-xs uppercase tracking-wider transition-all shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap"

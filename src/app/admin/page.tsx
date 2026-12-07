@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import QRCode from "qrcode";
 import {
   Building2,
   Users,
@@ -71,9 +72,7 @@ import {
   Award,
 } from "lucide-react";
 
-import { projectsData as initialProjects } from "@/modules/projects/data/projects.data";
 import { ProjectItem } from "@/modules/projects/types/projects.types";
-import { CREATORS_DATA as initialCreators } from "@/modules/creators/data/creators.data";
 import { 
   Creator, 
   CreatorCategory, 
@@ -81,23 +80,14 @@ import {
   ReachTier, 
   CreatorDemographics, 
   CreatorCaseStudy, 
-  CreatorRatePackage 
+  CreatorRatePackage,
+  CREATOR_CATEGORIES,
+  CREATOR_REACH_TIERS,
 } from "@/modules/creators/creators.types";
-import {
-  rentalPropertiesNearYou as initialRentals,
-  vacationHomesAndHotels as initialHotels,
-} from "@/modules/stay/data/stay.data";
 import { RentalProperty, StayProperty } from "@/modules/stay/types/stay.types";
-import { studioServicesData as initialStudioServices } from "@/modules/studio/data/studio.data";
 import { StudioServiceDetail } from "@/modules/studio/types/studio.types";
-import {
-  buildServicesData as initialBuildServices,
-  materialCategoriesData as initialMaterials,
-} from "@/modules/build/data/build.data";
 import { BuildServiceDetail, MaterialCategory } from "@/modules/build/types/build.types";
-import { testimonialsData as initialTestimonials } from "@/modules/testimonials/data/testimonials.data";
 import { TestimonialItem } from "@/modules/testimonials/types/testimonials.types";
-import { partnerBrandsData as initialPartnerBrands } from "@/modules/brands/data/brands.data";
 import { PartnerBrand } from "@/modules/brands/types/brands.types";
 import { initialAboutData } from "@/modules/about/data/about.data";
 import { AboutPageData } from "@/modules/about/types/about.types";
@@ -105,10 +95,13 @@ import { initialContactData } from "@/modules/contact/data/contact.data";
 import { ContactDetailsData } from "@/modules/contact/types/contact.types";
 import { siteConfig } from "@/config/site";
 import {
-  initialIncomeRecords,
-  initialAuditLogs,
   dynamicMatch,
   buildTransactionSearchString,
+  clearSensitiveAdminLocalStorage,
+  parseDateYMD,
+  getTimeRangeBounds,
+  getPaymentMethodOptionsForRecord,
+  filterFinancialRecords,
 } from "./finances-shared";
 
 import {
@@ -123,9 +116,19 @@ import {
   getPartnerBrandsFromDB,
   getSiteSettingsFromDB,
   bumpClientCacheVersion,
+  clearClientMemoryCache,
+  sanitizeUrlSlug,
+  ensureUniqueSlug,
+  MAX_IMAGE_UPLOAD_BYTES,
+  MAX_VIDEO_UPLOAD_BYTES,
+  ALLOWED_IMAGE_MIME_TYPES,
+  ALLOWED_VIDEO_MIME_TYPES,
 } from "@/lib/db-service";
+import { supabasePublic } from "@/lib/supabase";
+import { normalizeMediaMimeType } from "@/lib/media-utils";
 
 import {
+  serverCreateSignedUploadUrl,
   serverUpsertCreator as upsertCreatorInDB,
   serverDeleteCreator as deleteCreatorFromDB,
   serverUpsertProject as upsertProjectInDB,
@@ -138,120 +141,242 @@ import {
   serverDeleteStudioService as deleteStudioServiceFromDB,
   serverUpsertBuildService as upsertBuildServiceInDB,
   serverDeleteBuildService as deleteBuildServiceFromDB,
+  serverUpsertMaterial as upsertMaterialInDB,
+  serverDeleteMaterial as deleteMaterialFromDB,
   serverSaveAllMaterials as saveAllMaterialsInDB,
   serverUpsertTestimonial as upsertTestimonialInDB,
   serverDeleteTestimonial as deleteTestimonialFromDB,
+  serverUpsertPartnerBrand as upsertPartnerBrandInDB,
+  serverDeletePartnerBrand as deletePartnerBrandFromDB,
   serverSaveAllPartnerBrands as saveAllPartnerBrandsInDB,
   serverUpdateContactDetails as updateContactDetailsInDB,
   serverUpdateAboutContent as updateAboutContentInDB,
   serverUpdateTopCreators as updateTopCreatorsInDB,
+  serverGetAdminEmail,
+  serverUpdateAdminEmail,
   serverGetInquiries as getInquiriesFromDB,
   serverGetFinances as getFinancesFromDB,
   serverUpdateInquiryStatus as updateInquiryStatusInDB,
   serverDeleteInquiry as deleteInquiryFromDB,
   serverUpsertFinancialRecord as upsertFinancialRecordInDB,
   serverDeleteFinancialRecord as deleteFinancialRecordInDB,
+  serverRestoreFullBackup,
 } from "@/lib/admin-actions";
 
-import { logoutAdminAction, changePasswordAction } from "./actions";
+import {
+  logoutAdminAction,
+  changePasswordAction,
+  checkSessionAction,
+  getAdmin2FAStatusAction,
+  beginAdmin2FAEnrollmentAction,
+  confirmAdmin2FAEnrollmentAction,
+  regenerateAdmin2FARecoveryCodesAction,
+  disableAdmin2FAAction,
+} from "./actions";
 
-// Client-side Canvas WebP Image Compressor (reduces 4MB+ photos to ~80-150KB for instant load & zero egress bloat)
-async function compressImageFile(file: File, maxWidth = 1400, quality = 0.82): Promise<string> {
+// Client-side Canvas WebP Image Optimizer returning a binary File for Supabase Storage upload
+async function optimizeImageFileToWebP(file: File, maxWidth = 1400, quality = 0.82): Promise<File> {
   if (!file.type.startsWith("image/") || file.type === "image/svg+xml" || file.type === "image/gif") {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve((e.target?.result as string) || "");
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
+    return file;
   }
 
   return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const rawDataUrl = (event.target?.result as string) || "";
-      const img = new window.Image();
-      img.onload = () => {
-        try {
-          let width = img.width;
-          let height = img.height;
-          if (width > maxWidth) {
-            height = Math.round((height * maxWidth) / width);
-            width = maxWidth;
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            resolve(rawDataUrl);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const webpUrl = canvas.toDataURL("image/webp", quality);
-          resolve(webpUrl.length < rawDataUrl.length ? webpUrl : rawDataUrl);
-        } catch {
-          resolve(rawDataUrl);
+    const objectUrl = URL.createObjectURL(file);
+    const img = new window.Image();
+    img.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      try {
+        let width = img.width;
+        let height = img.height;
+        if (width > maxWidth) {
+          height = Math.round((height * maxWidth) / width);
+          width = maxWidth;
         }
-      };
-      img.onerror = () => resolve(rawDataUrl);
-      img.src = rawDataUrl;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (blob) => {
+            if (!blob || blob.size >= file.size) {
+              resolve(file);
+              return;
+            }
+            const baseName = file.name.replace(/\.[^/.]+$/, "") || "image";
+            const optimizedFile = new File([blob], `${baseName}.webp`, {
+              type: "image/webp",
+              lastModified: Date.now(),
+            });
+            resolve(optimizedFile);
+          },
+          "image/webp",
+          quality
+        );
+      } catch {
+        resolve(file);
+      }
     };
-    reader.readAsDataURL(file);
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
   });
 }
 
-// Initial Inquiries Data
-const initialInquiries = [
-  {
-    id: "inq_1",
-    name: "Pranab Gogoi",
-    phone: "+91 94350 12345",
-    email: "pranab.gogoi@assamtea.com",
-    service: "Architecture & Design",
-    budget: "₹5L - ₹10L",
-    message: "4-bedroom contemporary villa in Beltola, Guwahati. Need 3D elevation and layout.",
-    location: "Guwahati, Assam",
-    status: "NEW" as const,
-    date: "Today, 11:30 AM",
-  },
-  {
-    id: "inq_2",
-    name: "Bikash Barman",
-    phone: "+91 98640 67890",
-    email: "bikash.barman@gmail.com",
-    service: "Nayan Constructions",
-    budget: "₹25 Lakhs+",
-    message: "Turnkey RCC civil construction and certified material sourcing for commercial showroom.",
-    location: "Silchar, Assam",
-    status: "IN REVIEW" as const,
-    date: "Yesterday",
-  },
-  {
-    id: "inq_3",
-    name: "Mitali Das",
-    phone: "+91 97060 11223",
-    email: "mitali.das@lifestyle.in",
-    service: "Branding & Creative",
-    budget: "₹1L - ₹5L",
-    message: "Rebranding for boutique handloom label. Logo, packaging, and video production.",
-    location: "Dibrugarh, Assam",
-    status: "CONTACTED" as const,
-    date: "2 days ago",
-  },
-  {
-    id: "inq_4",
-    name: "Rohit Agrawal",
-    phone: "+91 98300 45678",
-    email: "rohit.agrawal@ventures.com",
-    service: "Property Rental",
-    budget: "₹35,000 / mo",
-    message: "Long-term rental lease of luxury 3BHK flat on GS Road for corporate guest house.",
-    location: "Guwahati, Assam",
-    status: "CLOSED" as const,
-    date: "3 days ago",
-  },
-];
+// Direct-to-Storage upload using server-generated Signed Upload URL (never sends binary/Base64 payload through Server Actions)
+async function uploadMediaFileToStorage(
+  file: File,
+  folder: string,
+  options?: {
+    allowVideo?: boolean;
+    maxWidth?: number;
+    quality?: number;
+    onProgress?: (percent: number) => void;
+  }
+): Promise<{ ok: boolean; publicUrl?: string; mediaType?: "image" | "video"; error?: string }> {
+  const mime = normalizeMediaMimeType(file.type);
+  const isImage = (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(mime);
+  const isVideo = (ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(mime);
+
+  if (!isImage && (!isVideo || !options?.allowVideo)) {
+    return {
+      ok: false,
+      error: options?.allowVideo
+        ? "Unsupported file format. Please upload JPG, PNG, WEBP, GIF, AVIF, MP4, WEBM, or MOV."
+        : "Unsupported image format. Please upload JPG, PNG, WEBP, GIF, or AVIF.",
+    };
+  }
+
+  const maxBytes = isVideo ? MAX_VIDEO_UPLOAD_BYTES : MAX_IMAGE_UPLOAD_BYTES;
+  if (!file.size || file.size <= 0) {
+    return { ok: false, error: "Selected file is empty." };
+  }
+  if (file.size > maxBytes) {
+    const maxMB = Math.round(maxBytes / (1024 * 1024));
+    const fileMB = (file.size / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      error: `File size (${fileMB} MB) exceeds the ${maxMB} MB limit for ${isVideo ? "videos" : "images"}.`,
+    };
+  }
+
+  options?.onProgress?.(5);
+  const fileToUpload = isImage
+    ? await optimizeImageFileToWebP(file, options?.maxWidth ?? 1400, options?.quality ?? 0.82)
+    : file;
+
+  const uploadMime = normalizeMediaMimeType(fileToUpload.type || mime);
+  const isUploadImage = (ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(uploadMime);
+  const isUploadVideo = (ALLOWED_VIDEO_MIME_TYPES as readonly string[]).includes(uploadMime);
+
+  if (!isUploadImage && (!isUploadVideo || !options?.allowVideo)) {
+    return {
+      ok: false,
+      error: options?.allowVideo
+        ? "Unsupported file format. Please upload JPG, PNG, WEBP, GIF, AVIF, MP4, WEBM, or MOV."
+        : "Unsupported image format. Please upload JPG, PNG, WEBP, GIF, or AVIF.",
+    };
+  }
+
+  options?.onProgress?.(15);
+  const signedRes = await serverCreateSignedUploadUrl({
+    fileName: fileToUpload.name,
+    contentType: uploadMime,
+    fileSize: fileToUpload.size,
+    folder,
+  });
+
+  if (!signedRes.ok || !signedRes.signedUrl || !signedRes.publicUrl) {
+    return {
+      ok: false,
+      error: signedRes.error || "Failed to authorize media upload with Supabase Storage.",
+    };
+  }
+
+  options?.onProgress?.(25);
+
+  // Upload binary directly to Supabase Storage signed URL with real-time progress
+  const xhrResult = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", signedRes.signedUrl!, true);
+      xhr.setRequestHeader("Content-Type", uploadMime);
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          const pct = Math.min(95, Math.round(25 + (ev.loaded / ev.total) * 70));
+          options?.onProgress?.(pct);
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve({ ok: true });
+        } else {
+          resolve({
+            ok: false,
+            error: `Storage upload rejected (HTTP ${xhr.status}).`,
+          });
+        }
+      };
+
+      xhr.onerror = () => {
+        resolve({ ok: false, error: "Network error while uploading file to Supabase Storage." });
+      };
+
+      xhr.send(fileToUpload);
+    } catch (err: any) {
+      resolve({ ok: false, error: err?.message || "Upload failed." });
+    }
+  });
+
+  if (!xhrResult.ok) {
+    // Fallback to supabase-js uploadToSignedUrl if XHR PUT was blocked
+    if (signedRes.path && signedRes.token) {
+      const { error: sdkErr } = await supabasePublic.storage
+        .from(signedRes.bucket || "media")
+        .uploadToSignedUrl(signedRes.path, signedRes.token, fileToUpload, {
+          contentType: uploadMime,
+          upsert: false,
+        });
+      if (sdkErr) {
+        return {
+          ok: false,
+          error: sdkErr.message || xhrResult.error || "Failed to upload media to Supabase Storage.",
+        };
+      }
+    } else {
+      return { ok: false, error: xhrResult.error || "Failed to upload media to Supabase Storage." };
+    }
+  }
+
+  options?.onProgress?.(100);
+  return {
+    ok: true,
+    publicUrl: signedRes.publicUrl,
+    mediaType: isVideo ? "video" : "image",
+  };
+}
+
+// Database-backed Client Inquiry type (no hardcoded demo records)
+interface AdminInquiry {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  service: string;
+  budget: string;
+  message: string;
+  location: string;
+  status: "NEW" | "IN REVIEW" | "CONTACTED" | "CLOSED";
+  date: string;
+}
 
 // Income Data Types with Pending Payment tracking
 export interface IncomeRecord {
@@ -367,23 +492,6 @@ export const BUILD_ICON_OPTIONS = [
   { name: "Compass", label: "Compass (Structural Survey & Site Layouts)" },
 ] as const;
 
-export const CREATOR_CATEGORIES: CreatorCategory[] = [
-  "High Fashion & Luxury",
-  "Tech & Gadgets",
-  "Viral UGC & Short-Form",
-  "3D & CGI Motion",
-  "Architecture & Spaces",
-  "Lifestyle & Travel",
-  "Fitness & Performance",
-];
-
-export const CREATOR_REACH_TIERS: ReachTier[] = [
-  "Rising (25K-100K)",
-  "Prime (100K-500K)",
-  "Macro (500K-1.5M)",
-  "Icon (1.5M+)",
-];
-
 export const CREATOR_DELIVERABLES: DeliverableFormat[] = [
   "4K Viral Reels & TikTok",
   "YouTube Long-Form",
@@ -436,6 +544,16 @@ export default function AdminDashboardPage() {
   // Navigation State
   const [activeTab, setActiveTab] = useState<TabType>("overview");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastType, setToastType] = useState<"success" | "error">("success");
+  const [isMutating, setIsMutating] = useState<boolean>(false);
+  const [isSavingContact, setIsSavingContact] = useState<boolean>(false);
+  const [uploadingSlot, setUploadingSlot] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadError, setUploadError] = useState<{
+    slot: string;
+    message: string;
+    retry?: () => void;
+  } | null>(null);
 
   // Stays Tab Sub-Filter & Management States
   const [stayFilter, setStayFilter] = useState<"ALL" | "RENTALS" | "HOTELS">("ALL");
@@ -448,16 +566,15 @@ export default function AdminDashboardPage() {
   const [stayFurnishing, setStayFurnishing] = useState<string>("Fully Furnished");
   const [stayCategory, setStayCategory] = useState<string>("Vacation Home");
 
-  // Core Data States
-  const [projects, setProjects] = useState<ProjectItem[]>(initialProjects);
-  const [creators, setCreators] = useState<Creator[]>(initialCreators);
-  const [topCreatorIds, setTopCreatorIds] = useState<string[]>([
-    "kai-vance",
-    "maya-solis",
-    "damon-cross",
-    "elena-rostova",
-    "zayn-malik-k",
-  ]);
+  // Live Database Hydration & Error States
+  const [isHydratingDB, setIsHydratingDB] = useState<boolean>(true);
+  const [dbSyncErrors, setDbSyncErrors] = useState<string[]>([]);
+  const [syncNonce, setSyncNonce] = useState<number>(0);
+
+  // Core Data States (Initialized empty — populated strictly from live Supabase DB)
+  const [projects, setProjects] = useState<ProjectItem[]>([]);
+  const [creators, setCreators] = useState<Creator[]>([]);
+  const [topCreatorIds, setTopCreatorIds] = useState<string[]>([]);
   const [creatorModalOpen, setCreatorModalOpen] = useState(false);
   const [editingCreator, setEditingCreator] = useState<Creator | null>(null);
   const [viewingCreator, setViewingCreator] = useState<Creator | null>(null);
@@ -466,9 +583,14 @@ export default function AdminDashboardPage() {
   const [creatorAvatar, setCreatorAvatar] = useState<string>("");
   const [creatorMediaType, setCreatorMediaType] = useState<"image" | "video">("image");
   const [creatorShowcaseMedia, setCreatorShowcaseMedia] = useState<string>("");
-  const [rentals, setRentals] = useState<RentalProperty[]>(initialRentals);
-  const [hotels, setHotels] = useState<StayProperty[]>(initialHotels);
-  const [inquiries, setInquiries] = useState(initialInquiries);
+  const [creatorDraftPackages, setCreatorDraftPackages] = useState<CreatorRatePackage[]>([]);
+  const [creatorDraftCaseStudies, setCreatorDraftCaseStudies] = useState<CreatorCaseStudy[]>([]);
+  const [creatorDraftTopLocations, setCreatorDraftTopLocations] = useState<
+    { name: string; percentage: number }[]
+  >([]);
+  const [rentals, setRentals] = useState<RentalProperty[]>([]);
+  const [hotels, setHotels] = useState<StayProperty[]>([]);
+  const [inquiries, setInquiries] = useState<AdminInquiry[]>([]);
   const [settings, setSettings] = useState<{
     name: string;
     phone: string;
@@ -483,23 +605,22 @@ export default function AdminDashboardPage() {
     whatsapp: siteConfig.contact.whatsapp,
   });
 
-  // Settings & Security States
+  // Settings & Security States (Server-side 2FA — never persisted in localStorage)
   const [themeMode, setThemeMode] = useState<"light" | "dark">("light");
   const [adminEmail, setAdminEmail] = useState<string>("admin@designnayan.com");
-  const [adminPasscode, setAdminPasscode] = useState<string>("");
   const [twoFactorEnabled, setTwoFactorEnabled] = useState<boolean>(false);
   const [twoFactorSecret, setTwoFactorSecret] = useState<string>("");
   const [twoFactorQrCode, setTwoFactorQrCode] = useState<string>("");
+  const [twoFactorQrDataUrl, setTwoFactorQrDataUrl] = useState<string>("");
   const [twoFactorVerifyInput, setTwoFactorVerifyInput] = useState<string>("");
   const [isSettingUp2FA, setIsSettingUp2FA] = useState<boolean>(false);
-  const [backupCodes, setBackupCodes] = useState<string[]>([
-    "8921-4301",
-    "6712-9934",
-    "4105-8821",
-    "9012-3345",
-    "7718-4920",
-    "5512-8803",
-  ]);
+  const [backupCodes, setBackupCodes] = useState<string[]>([]);
+  const [recoveryCodesRemaining, setRecoveryCodesRemaining] = useState<number>(0);
+  const [isDisabling2FA, setIsDisabling2FA] = useState<boolean>(false);
+  const [disable2FAPassword, setDisable2FAPassword] = useState<string>("");
+  const [disable2FACode, setDisable2FACode] = useState<string>("");
+  const [isRegeneratingCodes, setIsRegeneratingCodes] = useState<boolean>(false);
+  const [regenerateTotpCode, setRegenerateTotpCode] = useState<string>("");
 
   // Login 2FA Flow
   const [twoFactorLoginStep, setTwoFactorLoginStep] = useState(false);
@@ -537,14 +658,14 @@ export default function AdminDashboardPage() {
   const [contactData, setContactData] = useState<ContactDetailsData>(initialContactData);
 
   // Testimonials & Brands States
-  const [testimonials, setTestimonials] = useState<TestimonialItem[]>(initialTestimonials);
+  const [testimonials, setTestimonials] = useState<TestimonialItem[]>([]);
   const [testimonialModalOpen, setTestimonialModalOpen] = useState(false);
   const [editingTestimonial, setEditingTestimonial] = useState<TestimonialItem | null>(null);
   const [testimonialSearchQuery, setTestimonialSearchQuery] = useState("");
   const [testimonialRating, setTestimonialRating] = useState<number>(5);
   const [testimonialAvatar, setTestimonialAvatar] = useState<string>("");
 
-  const [partnerBrands, setPartnerBrands] = useState<PartnerBrand[]>(initialPartnerBrands);
+  const [partnerBrands, setPartnerBrands] = useState<PartnerBrand[]>([]);
   const [brandModalOpen, setBrandModalOpen] = useState(false);
   const [editingBrand, setEditingBrand] = useState<PartnerBrand | null>(null);
   const [brandSearchQuery, setBrandSearchQuery] = useState("");
@@ -564,7 +685,7 @@ export default function AdminDashboardPage() {
   }, [testimonialModalOpen, editingTestimonial]);
 
   // Studio & Design Services States
-  const [studioServices, setStudioServices] = useState<StudioServiceDetail[]>(initialStudioServices);
+  const [studioServices, setStudioServices] = useState<StudioServiceDetail[]>([]);
   const [studioModalOpen, setStudioModalOpen] = useState(false);
   const [editingStudioService, setEditingStudioService] = useState<StudioServiceDetail | null>(null);
   const [viewingStudioService, setViewingStudioService] = useState<StudioServiceDetail | null>(null);
@@ -591,7 +712,7 @@ export default function AdminDashboardPage() {
   }, [studioModalOpen, editingStudioService]);
 
   // Build & Civil Services States
-  const [buildServices, setBuildServices] = useState<BuildServiceDetail[]>(initialBuildServices);
+  const [buildServices, setBuildServices] = useState<BuildServiceDetail[]>([]);
   const [buildModalOpen, setBuildModalOpen] = useState(false);
   const [editingBuildService, setEditingBuildService] = useState<BuildServiceDetail | null>(null);
   const [viewingBuildService, setViewingBuildService] = useState<BuildServiceDetail | null>(null);
@@ -649,14 +770,14 @@ export default function AdminDashboardPage() {
   }, [stayModalOpen, editingStayProperty]);
 
   // Wholesale Materials States
-  const [materials, setMaterials] = useState<MaterialCategory[]>(initialMaterials);
+  const [materials, setMaterials] = useState<MaterialCategory[]>([]);
   const [materialModalOpen, setMaterialModalOpen] = useState(false);
   const [editingMaterial, setEditingMaterial] = useState<MaterialCategory | null>(null);
   const [viewingMaterial, setViewingMaterial] = useState<MaterialCategory | null>(null);
 
-  // Income Management States
-  const [incomeRecords, setIncomeRecords] = useState<IncomeRecord[]>(initialIncomeRecords);
-  const [incomeAuditLogs, setIncomeAuditLogs] = useState<IncomeAuditLog[]>(initialAuditLogs);
+  // Income Management States (Initialized empty — populated strictly from live Supabase DB)
+  const [incomeRecords, setIncomeRecords] = useState<IncomeRecord[]>([]);
+  const [incomeAuditLogs, setIncomeAuditLogs] = useState<IncomeAuditLog[]>([]);
   const [incomeTimeFilter, setIncomeTimeFilter] = useState<TimeFilterType>("this_month");
   const [incomeCategoryFilter, setIncomeCategoryFilter] = useState<string>("ALL");
   const [incomePaymentFilter, setIncomePaymentFilter] = useState<PaymentStatusFilter>("ALL");
@@ -687,184 +808,32 @@ export default function AdminDashboardPage() {
     }
   }, [projectModalOpen, editingProject]);
 
-  // Load persistent financial & settings data
+  // Generate local scannable QR code data URL from otpauth:// URI (zero external requests)
   useEffect(() => {
-
-    const savedIncome = localStorage.getItem("dn_admin_income");
-    if (savedIncome) {
-      try {
-        const parsed = JSON.parse(savedIncome);
-        if (Array.isArray(parsed)) {
-          // Filter out legacy dummy records so finance stays clean
-          const cleanRecords = parsed.filter(
-            (r: any) =>
-              r &&
-              typeof r.id === "string" &&
-              r.clientName !== "Barpeta Commercial Complex" &&
-              r.clientName !== "Dr. B. Sarma"
-          );
-          setIncomeRecords(cleanRecords);
-          localStorage.setItem("dn_admin_income", JSON.stringify(cleanRecords));
-        } else {
-          setIncomeRecords([]);
-          localStorage.setItem("dn_admin_income", JSON.stringify([]));
-        }
-      } catch {
-        setIncomeRecords([]);
-        localStorage.setItem("dn_admin_income", JSON.stringify([]));
-      }
-    } else {
-      setIncomeRecords([]);
-      localStorage.setItem("dn_admin_income", JSON.stringify([]));
+    let active = true;
+    if (!twoFactorQrCode) {
+      setTwoFactorQrDataUrl("");
+      return;
     }
+    QRCode.toDataURL(twoFactorQrCode, {
+      width: 176,
+      margin: 2,
+      errorCorrectionLevel: "M",
+      color: { dark: "#111827", light: "#ffffff" },
+    })
+      .then((dataUrl) => {
+        if (active) setTwoFactorQrDataUrl(dataUrl);
+      })
+      .catch(() => {
+        if (active) setTwoFactorQrDataUrl("");
+      });
+    return () => {
+      active = false;
+    };
+  }, [twoFactorQrCode]);
 
-    const savedLogs = localStorage.getItem("dn_admin_income_logs");
-    if (savedLogs) {
-      try {
-        const parsedLogs = JSON.parse(savedLogs);
-        if (Array.isArray(parsedLogs)) {
-          // Filter out legacy dummy logs so history stays clean
-          const cleanLogs = parsedLogs.filter(
-            (l: any) =>
-              l &&
-              typeof l.id === "string" &&
-              !l.description?.includes("Barpeta Commercial Complex")
-          );
-          setIncomeAuditLogs(cleanLogs);
-          localStorage.setItem("dn_admin_income_logs", JSON.stringify(cleanLogs));
-        } else {
-          setIncomeAuditLogs([]);
-          localStorage.setItem("dn_admin_income_logs", JSON.stringify([]));
-        }
-      } catch {
-        setIncomeAuditLogs([]);
-        localStorage.setItem("dn_admin_income_logs", JSON.stringify([]));
-      }
-    } else {
-      setIncomeAuditLogs([]);
-      localStorage.setItem("dn_admin_income_logs", JSON.stringify([]));
-    }
-
-    const savedStudio = localStorage.getItem("dn_studio_services");
-    if (savedStudio) {
-      try {
-        const parsed = JSON.parse(savedStudio);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setStudioServices(parsed);
-        }
-      } catch {}
-    }
-
-    const savedBuild = localStorage.getItem("dn_build_services");
-    if (savedBuild) {
-      try {
-        const parsed = JSON.parse(savedBuild);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setBuildServices(parsed);
-        }
-      } catch {}
-    }
-
-    const savedMaterials = localStorage.getItem("dn_build_materials");
-    if (savedMaterials) {
-      try {
-        const parsed = JSON.parse(savedMaterials);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setMaterials(parsed);
-        }
-      } catch {}
-    }
-    const savedProjects = localStorage.getItem("dn_projects");
-    if (savedProjects) {
-      try {
-        const parsed = JSON.parse(savedProjects);
-        if (Array.isArray(parsed)) {
-          setProjects(parsed);
-        }
-      } catch {}
-    }
-
-    const savedCreators = localStorage.getItem("dn_creators");
-    if (savedCreators) {
-      try {
-        const parsed = JSON.parse(savedCreators);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setCreators(parsed);
-        }
-      } catch {}
-    }
-
-    const savedTop = localStorage.getItem("dn_top_creators");
-    if (savedTop) {
-      try {
-        const parsed = JSON.parse(savedTop);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setTopCreatorIds(parsed.map((item: any) => typeof item === "string" ? item : item?.creatorId).filter(Boolean).slice(0, 5));
-        }
-      } catch {}
-    }
-
-    const savedRentals = localStorage.getItem("dn_stay_rentals");
-    if (savedRentals) {
-      try {
-        const parsed = JSON.parse(savedRentals);
-        if (Array.isArray(parsed)) {
-          setRentals(parsed);
-        }
-      } catch {}
-    }
-
-    const savedHotels = localStorage.getItem("dn_stay_hotels");
-    if (savedHotels) {
-      try {
-        const parsed = JSON.parse(savedHotels);
-        if (Array.isArray(parsed)) {
-          setHotels(parsed);
-        }
-      } catch {}
-    }
-
-    const savedAbout = localStorage.getItem("dn_about_data");
-    if (savedAbout) {
-      try {
-        const parsed = JSON.parse(savedAbout);
-        if (parsed && typeof parsed === "object") {
-          setAboutData(parsed);
-        }
-      } catch {}
-    }
-
-    const savedContact = localStorage.getItem("dn_contact_details");
-    if (savedContact) {
-      try {
-        const parsed = JSON.parse(savedContact);
-        if (parsed && typeof parsed === "object") {
-          setContactData(parsed);
-        }
-      } catch {}
-    }
-
-    const savedTestimonials = localStorage.getItem("dn_testimonials");
-    if (savedTestimonials) {
-      try {
-        const parsed = JSON.parse(savedTestimonials);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setTestimonials(parsed);
-        }
-      } catch {}
-    }
-
-    const savedBrands = localStorage.getItem("dn_partner_brands");
-    if (savedBrands) {
-      try {
-        const parsed = JSON.parse(savedBrands);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setPartnerBrands(parsed);
-        }
-      } catch {}
-    }
-
-    // Load Settings & Security Configurations
+  // Load non-data UI preferences and purge legacy client-side auth keys
+  useEffect(() => {
     const savedTheme = localStorage.getItem("dn_admin_theme") as "light" | "dark" | null;
     if (savedTheme === "light" || savedTheme === "dark") {
       setThemeMode(savedTheme);
@@ -883,28 +852,13 @@ export default function AdminDashboardPage() {
       setEmailInput(savedEmail);
     }
 
-    const savedPasscode = localStorage.getItem("dn_admin_passcode");
-    if (savedPasscode) {
-      setAdminPasscode(savedPasscode);
-    }
-
-    const saved2FA = localStorage.getItem("dn_admin_2fa_enabled");
-    if (saved2FA !== null) {
-      setTwoFactorEnabled(saved2FA === "true");
-    }
-
-    const saved2FASecret = localStorage.getItem("dn_admin_2fa_secret");
-    if (saved2FASecret) {
-      setTwoFactorSecret(saved2FASecret);
-    }
-
-    const savedCodes = localStorage.getItem("dn_admin_backup_codes");
-    if (savedCodes) {
-      try {
-        const parsed = JSON.parse(savedCodes);
-        if (Array.isArray(parsed) && parsed.length > 0) setBackupCodes(parsed);
-      } catch {}
-    }
+    // Purge any legacy client-side passcode or 2FA localStorage keys (`SEC-02` / `SEC-06`)
+    try {
+      localStorage.removeItem("dn_admin_passcode");
+      localStorage.removeItem("dn_admin_2fa_enabled");
+      localStorage.removeItem("dn_admin_2fa_secret");
+      localStorage.removeItem("dn_admin_backup_codes");
+    } catch {}
 
     const savedTimeout = localStorage.getItem("dn_admin_session_timeout");
     if (savedTimeout) {
@@ -920,81 +874,16 @@ export default function AdminDashboardPage() {
     if (savedPush !== null) {
       setPushNotificationEnabled(savedPush === "true");
     }
-
-    // Initialize state from LocalStorage
-    try {
-      const savedInq = localStorage.getItem("dn_inquiries");
-      if (savedInq) {
-        const parsed = JSON.parse(savedInq);
-        if (Array.isArray(parsed)) setInquiries(parsed);
-      }
-      const savedProjects = localStorage.getItem("dn_projects");
-      if (savedProjects) {
-        const parsed = JSON.parse(savedProjects);
-        if (Array.isArray(parsed)) setProjects(parsed);
-      }
-      const savedCreators = localStorage.getItem("dn_creators");
-      if (savedCreators) {
-        const parsed = JSON.parse(savedCreators);
-        if (Array.isArray(parsed)) setCreators(parsed);
-      }
-      const savedTop = localStorage.getItem("dn_top_creators");
-      if (savedTop) {
-        const parsed = JSON.parse(savedTop);
-        if (Array.isArray(parsed)) setTopCreatorIds(parsed);
-      }
-      const savedRentals = localStorage.getItem("dn_stay_rentals");
-      if (savedRentals) {
-        const parsed = JSON.parse(savedRentals);
-        if (Array.isArray(parsed)) setRentals(parsed);
-      }
-      const savedHotels = localStorage.getItem("dn_stay_hotels");
-      if (savedHotels) {
-        const parsed = JSON.parse(savedHotels);
-        if (Array.isArray(parsed)) setHotels(parsed);
-      }
-      const savedStudio = localStorage.getItem("dn_studio_services");
-      if (savedStudio) {
-        const parsed = JSON.parse(savedStudio);
-        if (Array.isArray(parsed)) setStudioServices(parsed);
-      }
-      const savedBuild = localStorage.getItem("dn_build_services");
-      if (savedBuild) {
-        const parsed = JSON.parse(savedBuild);
-        if (Array.isArray(parsed)) setBuildServices(parsed);
-      }
-      const savedMats = localStorage.getItem("dn_build_materials");
-      if (savedMats) {
-        const parsed = JSON.parse(savedMats);
-        if (Array.isArray(parsed)) setMaterials(parsed);
-      }
-      const savedTestimonials = localStorage.getItem("dn_testimonials");
-      if (savedTestimonials) {
-        const parsed = JSON.parse(savedTestimonials);
-        if (Array.isArray(parsed)) setTestimonials(parsed);
-      }
-      const savedBrands = localStorage.getItem("dn_partner_brands");
-      if (savedBrands) {
-        const parsed = JSON.parse(savedBrands);
-        if (Array.isArray(parsed)) setPartnerBrands(parsed);
-      }
-      const savedAbout = localStorage.getItem("dn_about_data");
-      if (savedAbout) {
-        const parsed = JSON.parse(savedAbout);
-        if (parsed) setAboutData(parsed);
-      }
-      const savedContact = localStorage.getItem("dn_contact_details");
-      if (savedContact) {
-        const parsed = JSON.parse(savedContact);
-        if (parsed) setContactData(parsed);
-      }
-    } catch {}
   }, []);
 
   // Hydrate all collections directly from live Supabase DB
   useEffect(() => {
     let isMounted = true;
     async function syncFromSupabase() {
+      if (isMounted) {
+        setIsHydratingDB(true);
+        setDbSyncErrors([]);
+      }
       try {
         const [
           creatorsDB,
@@ -1009,91 +898,236 @@ export default function AdminDashboardPage() {
           settingsDB,
           inquiriesDB,
           financeDB,
+          twoFaStatusDB,
+          adminEmailDB,
         ] = await Promise.all([
-          getCreatorsFromDB(),
-          getProjectsFromDB(),
-          getStayRentalsFromDB(),
-          getStayHotelsFromDB(),
-          getStudioServicesFromDB(),
-          getBuildServicesFromDB(),
-          getMaterialsFromDB(),
-          getTestimonialsFromDB(),
-          getPartnerBrandsFromDB(),
-          getSiteSettingsFromDB(),
-          getInquiriesFromDB(),
-          getFinancesFromDB(),
+          getCreatorsFromDB().catch(() => null),
+          getProjectsFromDB().catch(() => null),
+          getStayRentalsFromDB().catch(() => null),
+          getStayHotelsFromDB().catch(() => null),
+          getStudioServicesFromDB().catch(() => null),
+          getBuildServicesFromDB().catch(() => null),
+          getMaterialsFromDB().catch(() => null),
+          getTestimonialsFromDB().catch(() => null),
+          getPartnerBrandsFromDB().catch(() => null),
+          getSiteSettingsFromDB().catch(() => null),
+          getInquiriesFromDB().catch((err) => {
+            if (String(err?.message || "").toLowerCase().includes("unauthorized")) {
+              clearSensitiveAdminLocalStorage();
+              clearClientMemoryCache();
+              if (isMounted) {
+                setIsAuthenticated(false);
+                setInquiries([]);
+                setIncomeRecords([]);
+                setIncomeAuditLogs([]);
+              }
+              window.location.replace("/");
+            }
+            return null;
+          }),
+          getFinancesFromDB().catch((err) => {
+            if (String(err?.message || "").toLowerCase().includes("unauthorized")) {
+              clearSensitiveAdminLocalStorage();
+              clearClientMemoryCache();
+              if (isMounted) {
+                setIsAuthenticated(false);
+                setInquiries([]);
+                setIncomeRecords([]);
+                setIncomeAuditLogs([]);
+              }
+              window.location.replace("/");
+            }
+            return null;
+          }),
+          getAdmin2FAStatusAction().catch(() => null),
+          serverGetAdminEmail().catch(() => null),
         ]);
 
         if (!isMounted) return;
 
+        const failedSections: string[] = [];
+
         if (creatorsDB !== null) {
           setCreators(creatorsDB);
           try { localStorage.setItem("dn_creators", JSON.stringify(creatorsDB)); } catch {}
+        } else {
+          failedSections.push("Creators");
         }
         if (projectsDB !== null) {
           setProjects(projectsDB);
           try { localStorage.setItem("dn_projects", JSON.stringify(projectsDB)); } catch {}
+        } else {
+          failedSections.push("Portfolio");
         }
         if (rentalsDB !== null) {
           setRentals(rentalsDB);
           try { localStorage.setItem("dn_stay_rentals", JSON.stringify(rentalsDB)); } catch {}
+        } else {
+          failedSections.push("Stay Rentals");
         }
         if (hotelsDB !== null) {
           setHotels(hotelsDB);
           try { localStorage.setItem("dn_stay_hotels", JSON.stringify(hotelsDB)); } catch {}
+        } else {
+          failedSections.push("Stay Hotels");
         }
         if (studioDB !== null) {
           setStudioServices(studioDB);
           try { localStorage.setItem("dn_studio_services", JSON.stringify(studioDB)); } catch {}
+        } else {
+          failedSections.push("Studio Services");
         }
         if (buildDB !== null) {
           setBuildServices(buildDB);
           try { localStorage.setItem("dn_build_services", JSON.stringify(buildDB)); } catch {}
+        } else {
+          failedSections.push("Build Services");
         }
         if (materialsDB !== null) {
           setMaterials(materialsDB);
           try { localStorage.setItem("dn_build_materials", JSON.stringify(materialsDB)); } catch {}
+        } else {
+          failedSections.push("Materials");
         }
         if (testimonialsDB !== null) {
           setTestimonials(testimonialsDB);
           try { localStorage.setItem("dn_testimonials", JSON.stringify(testimonialsDB)); } catch {}
+        } else {
+          failedSections.push("Testimonials");
         }
         if (brandsDB !== null) {
           setPartnerBrands(brandsDB);
           try { localStorage.setItem("dn_partner_brands", JSON.stringify(brandsDB)); } catch {}
+        } else {
+          failedSections.push("Partner Brands");
         }
-        if (settingsDB?.about) {
-          setAboutData(settingsDB.about);
-          try { localStorage.setItem("dn_about_data", JSON.stringify(settingsDB.about)); } catch {}
-        }
-        if (settingsDB?.contact) {
-          setContactData(settingsDB.contact);
-          try { localStorage.setItem("dn_contact_details", JSON.stringify(settingsDB.contact)); } catch {}
-        }
-        if (Array.isArray(settingsDB?.topCreatorIds) && settingsDB.topCreatorIds.length > 0) {
-          setTopCreatorIds(settingsDB.topCreatorIds);
-          try { localStorage.setItem("dn_top_creators", JSON.stringify(settingsDB.topCreatorIds)); } catch {}
+        if (settingsDB !== null) {
+          if (settingsDB?.about) {
+            setAboutData(settingsDB.about);
+            try { localStorage.setItem("dn_about_data", JSON.stringify(settingsDB.about)); } catch {}
+          }
+          if (settingsDB?.contact) {
+            setContactData(settingsDB.contact);
+            try { localStorage.setItem("dn_contact_details", JSON.stringify(settingsDB.contact)); } catch {}
+          }
+          if (Array.isArray(settingsDB?.topCreatorIds)) {
+            setTopCreatorIds(settingsDB.topCreatorIds);
+            try { localStorage.setItem("dn_top_creators", JSON.stringify(settingsDB.topCreatorIds)); } catch {}
+          }
+        } else {
+          failedSections.push("Site Settings");
         }
         if (inquiriesDB !== null) {
           setInquiries(inquiriesDB);
           try { localStorage.setItem("dn_inquiries", JSON.stringify(inquiriesDB)); } catch {}
+        } else {
+          failedSections.push("Client Inquiries");
         }
-        if (financeDB?.records) {
-          setIncomeRecords(financeDB.records);
-          try { localStorage.setItem("dn_admin_income", JSON.stringify(financeDB.records)); } catch {}
+        if (financeDB !== null) {
+          if (Array.isArray(financeDB.records)) {
+            setIncomeRecords(financeDB.records);
+            try { localStorage.setItem("dn_admin_income", JSON.stringify(financeDB.records)); } catch {}
+          }
+          if (Array.isArray(financeDB.logs)) {
+            setIncomeAuditLogs(financeDB.logs);
+            try { localStorage.setItem("dn_admin_income_logs", JSON.stringify(financeDB.logs)); } catch {}
+          }
+        } else {
+          failedSections.push("Finances");
         }
-        if (financeDB?.logs) {
-          setIncomeAuditLogs(financeDB.logs);
-          try { localStorage.setItem("dn_admin_income_logs", JSON.stringify(financeDB.logs)); } catch {}
+        if (twoFaStatusDB && twoFaStatusDB.ok) {
+          setTwoFactorEnabled(Boolean(twoFaStatusDB.enabled));
+          setRecoveryCodesRemaining(Number(twoFaStatusDB.recoveryCodesRemaining ?? 0));
         }
+        if (adminEmailDB?.ok && adminEmailDB.email) {
+          setAdminEmail(adminEmailDB.email);
+          setEmailInput(adminEmailDB.email);
+          try { localStorage.setItem("dn_admin_email", adminEmailDB.email); } catch {}
+        }
+
+        setDbSyncErrors(failedSections);
       } catch (err) {
         console.error("Supabase hydration error in Admin:", err);
+        if (isMounted) {
+          setDbSyncErrors(["Database connection"]);
+        }
+      } finally {
+        if (isMounted) {
+          setIsHydratingDB(false);
+        }
       }
     }
 
     syncFromSupabase();
     return () => {
       isMounted = false;
+    };
+  }, [syncNonce]);
+
+  // SEC-3.3-02: BFCache / Back-Forward Navigation Guard for /admin
+  // Re-verifies active server session on `pageshow` (especially when restored from browser BFCache via `event.persisted`)
+  // and on tab visibility restore, immediately purging sensitive memory/storage and replacing history if unauthenticated.
+  useEffect(() => {
+    let active = true;
+
+    const verifyActiveAdminSession = async (isPersistedRestore: boolean) => {
+      if (isPersistedRestore) {
+        // Immediately hide and clear sensitive state while re-verifying a BFCache snapshot
+        setInquiries([]);
+        setIncomeRecords([]);
+        setIncomeAuditLogs([]);
+      }
+      try {
+        const res = await checkSessionAction();
+        if (!active) return;
+        if (!res.authenticated) {
+          setIsAuthenticated(false);
+          setInquiries([]);
+          setIncomeRecords([]);
+          setIncomeAuditLogs([]);
+          clearSensitiveAdminLocalStorage();
+          clearClientMemoryCache();
+          window.location.replace("/");
+        } else if (isPersistedRestore) {
+          // Force a clean server render if restored from BFCache while still authenticated
+          window.location.reload();
+        }
+      } catch {
+        if (!active) return;
+        setIsAuthenticated(false);
+        setInquiries([]);
+        setIncomeRecords([]);
+        setIncomeAuditLogs([]);
+        clearSensitiveAdminLocalStorage();
+        clearClientMemoryCache();
+        window.location.replace("/");
+      }
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      const navEntries =
+        typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+          ? (performance.getEntriesByType("navigation") as PerformanceNavigationTiming[])
+          : [];
+      const isBackForward =
+        event.persisted || (navEntries.length > 0 && navEntries[0].type === "back_forward");
+      if (isBackForward) {
+        verifyActiveAdminSession(true);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        verifyActiveAdminSession(false);
+      }
+    };
+
+    window.addEventListener("pageshow", handlePageShow);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      active = false;
+      window.removeEventListener("pageshow", handlePageShow);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
 
@@ -1201,27 +1235,66 @@ export default function AdminDashboardPage() {
 
   // Save About page changes to LocalStorage & Supabase
   const updateAboutDataWithStorage = async (data: AboutPageData): Promise<boolean> => {
-    setAboutData(data);
+    if (isMutating || uploadingSlot) return false;
+    if (isHydratingDB) {
+      showToast("Please wait for live About page data to finish loading.", "error");
+      return false;
+    }
+    if (dbSyncErrors.includes("Site Settings")) {
+      showToast("Cannot save About page while live Site Settings failed to load. Please Retry Sync first.", "error");
+      return false;
+    }
+    setIsMutating(true);
     try {
-      localStorage.setItem("dn_about_data", JSON.stringify(data));
-      window.dispatchEvent(new Event("storage"));
-    } catch {}
-    bumpClientCacheVersion();
-    updateAboutContentInDB(data).catch((err) => console.error("Error saving about data:", err));
-    showToast("About page saved successfully!");
-    return true;
+      const res = await updateAboutContentInDB(data);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save About page to database.", "error");
+        return false;
+      }
+      setAboutData(data);
+      try {
+        localStorage.setItem("dn_about_data", JSON.stringify(data));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      showToast("About page saved successfully!");
+      return true;
+    } catch (err) {
+      console.error("Error saving about data:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save About page.", "error");
+      return false;
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   // Save Contact details changes to LocalStorage & Supabase
-  const updateContactDataWithStorage = async (data: ContactDetailsData) => {
-    setContactData(data);
+  const updateContactDataWithStorage = async (data: ContactDetailsData): Promise<boolean> => {
+    if (isMutating || isSavingContact) return false;
+    setIsSavingContact(true);
+    setIsMutating(true);
     try {
-      localStorage.setItem("dn_contact_details", JSON.stringify(data));
-      window.dispatchEvent(new Event("storage"));
-    } catch {}
-    bumpClientCacheVersion();
-    updateContactDetailsInDB(data).catch((err) => console.error("Error saving contact data:", err));
-    showToast("Contact details updated successfully");
+      const res = await updateContactDetailsInDB(data);
+      if (!res.ok) {
+        showToast(res.error || "Failed to update contact details in database.", "error");
+        return false;
+      }
+      setContactData(data);
+      try {
+        localStorage.setItem("dn_contact_details", JSON.stringify(data));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      showToast("Contact details updated successfully");
+      return true;
+    } catch (err) {
+      console.error("Error saving contact data:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save contact details.", "error");
+      return false;
+    } finally {
+      setIsSavingContact(false);
+      setIsMutating(false);
+    }
   };
 
   // Save Projects changes to LocalStorage
@@ -1264,15 +1337,26 @@ export default function AdminDashboardPage() {
   };
 
   // Save Top Creators of the Month Spotlight to LocalStorage & Supabase
-  const updateTopCreatorsWithStorage = (newIds: string[]) => {
+  const updateTopCreatorsWithStorage = async (newIds: string[]): Promise<boolean> => {
     const clamped = newIds.slice(0, 5);
-    setTopCreatorIds(clamped);
     try {
-      localStorage.setItem("dn_top_creators", JSON.stringify(clamped));
-      window.dispatchEvent(new Event("storage"));
-    } catch {}
-    bumpClientCacheVersion();
-    updateTopCreatorsInDB(clamped).catch((err) => console.error("Error saving top creators:", err));
+      const res = await updateTopCreatorsInDB(clamped);
+      if (!res.ok) {
+        showToast(res.error || "Failed to update Top Creators in database.", "error");
+        return false;
+      }
+      setTopCreatorIds(clamped);
+      try {
+        localStorage.setItem("dn_top_creators", JSON.stringify(clamped));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      return true;
+    } catch (err) {
+      console.error("Error saving top creators:", err);
+      showToast(err instanceof Error ? err.message : "Failed to update Top Creators.", "error");
+      return false;
+    }
   };
 
   // Save Income & Logs changes to LocalStorage
@@ -1303,14 +1387,25 @@ export default function AdminDashboardPage() {
     bumpClientCacheVersion();
   };
 
-  const updateMaterialsWithStorage = (mats: MaterialCategory[]) => {
-    setMaterials(mats);
+  const updateMaterialsWithStorage = async (mats: MaterialCategory[]): Promise<boolean> => {
     try {
-      localStorage.setItem("dn_build_materials", JSON.stringify(mats));
-      window.dispatchEvent(new Event("storage"));
-    } catch {}
-    bumpClientCacheVersion();
-    saveAllMaterialsInDB(mats).catch((err) => console.error("Error saving materials:", err));
+      const res = await saveAllMaterialsInDB(mats);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save building materials to database.", "error");
+        return false;
+      }
+      setMaterials(mats);
+      try {
+        localStorage.setItem("dn_build_materials", JSON.stringify(mats));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      return true;
+    } catch (err) {
+      console.error("Error saving materials:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save building materials.", "error");
+      return false;
+    }
   };
 
   const updateTestimonialsWithStorage = (list: TestimonialItem[]) => {
@@ -1322,56 +1417,31 @@ export default function AdminDashboardPage() {
     bumpClientCacheVersion();
   };
 
-  const updateBrandsWithStorage = (list: PartnerBrand[]) => {
-    setPartnerBrands(list);
+  const updateBrandsWithStorage = async (list: PartnerBrand[]): Promise<boolean> => {
     try {
-      localStorage.setItem("dn_partner_brands", JSON.stringify(list));
-      window.dispatchEvent(new Event("storage"));
-    } catch {}
-    bumpClientCacheVersion();
-    saveAllPartnerBrandsInDB(list).catch((err) => console.error("Error saving partner brands:", err));
+      const res = await saveAllPartnerBrandsInDB(list);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save partner brands to database.", "error");
+        return false;
+      }
+      setPartnerBrands(list);
+      try {
+        localStorage.setItem("dn_partner_brands", JSON.stringify(list));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      return true;
+    } catch (err) {
+      console.error("Error saving partner brands:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save partner brands.", "error");
+      return false;
+    }
   };
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, type: "success" | "error" = "success") => {
+    setToastType(type);
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 2500);
-  };
-
-  const handleLogin = (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError("");
-    const storedPasscode = localStorage.getItem("dn_admin_passcode") || "admin123";
-    if (passcode !== storedPasscode && passcode !== "admin123") {
-      setAuthError("Incorrect password. Please verify and try again.");
-      return;
-    }
-    setAuthError("");
-    if (twoFactorEnabled) {
-      setTwoFactorLoginStep(true);
-    } else {
-      setIsAuthenticated(true);
-      localStorage.setItem("dn_admin_auth", "true");
-      showToast("Signed in successfully");
-    }
-  };
-
-  const handleVerify2FA = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanCode = loginOtpCode.trim();
-    if (!cleanCode) {
-      setAuthError("Please enter your 6-digit authenticator code or emergency backup code.");
-      return;
-    }
-    if (backupCodes.includes(cleanCode) || cleanCode.length === 6) {
-      setIsAuthenticated(true);
-      localStorage.setItem("dn_admin_auth", "true");
-      setTwoFactorLoginStep(false);
-      setLoginOtpCode("");
-      setAuthError("");
-      showToast("Two-Factor Authentication verified. Welcome back!");
-    } else {
-      setAuthError("Invalid verification code. Please check your authenticator app.");
-    }
+    setTimeout(() => setToastMessage(null), type === "error" ? 5000 : 2800);
   };
 
   const handleLogout = async () => {
@@ -1379,11 +1449,32 @@ export default function AdminDashboardPage() {
     setTwoFactorLoginStep(false);
     setPasscode("");
     setLoginOtpCode("");
+    setCurrentPasscodeInput("");
+    setNewPasscodeInput("");
+    setConfirmPasscodeInput("");
+    setTwoFactorSecret("");
+    setTwoFactorQrCode("");
+    setTwoFactorVerifyInput("");
+    setBackupCodes([]);
+    setIsSettingUp2FA(false);
+    setIsDisabling2FA(false);
+    setDisable2FAPassword("");
+    setDisable2FACode("");
+    setIsRegeneratingCodes(false);
+    setRegenerateTotpCode("");
+    setIncomeRecords([]);
+    setIncomeAuditLogs([]);
+    setInquiries([]);
+    setViewingIncomeDetail(null);
+    setEditingIncome(null);
+    setIncomeModalOpen(false);
+    clearSensitiveAdminLocalStorage();
+    clearClientMemoryCache();
+    bumpClientCacheVersion();
     try {
-      localStorage.removeItem("dn_admin_auth");
+      await logoutAdminAction();
     } catch {}
-    await logoutAdminAction();
-    window.location.href = "/";
+    window.location.replace("/");
   };
 
   const handleToggleTheme = (mode: "light" | "dark") => {
@@ -1401,17 +1492,34 @@ export default function AdminDashboardPage() {
     showToast(`Switched to ${mode === "dark" ? "Midnight Dark" : "Clean Light"} mode`);
   };
 
-  const handleUpdateEmail = (e: React.FormEvent) => {
+  const handleUpdateEmail = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!emailInput || !emailInput.includes("@")) {
-      showToast("Please provide a valid email address.");
+    if (isMutating) return;
+    const trimmed = emailInput.trim().toLowerCase();
+    if (!trimmed || !trimmed.includes("@")) {
+      showToast("Please provide a valid email address.", "error");
       return;
     }
-    setAdminEmail(emailInput.trim());
+
+    setIsMutating(true);
     try {
-      localStorage.setItem("dn_admin_email", emailInput.trim());
-    } catch {}
-    showToast("Admin email updated successfully!");
+      const res = await serverUpdateAdminEmail(trimmed);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save admin email to database.", "error");
+        return;
+      }
+      setAdminEmail(trimmed);
+      setEmailInput(trimmed);
+      try {
+        localStorage.setItem("dn_admin_email", trimmed);
+      } catch {}
+      showToast("Admin email updated and saved to database!");
+    } catch (err) {
+      console.error("Error updating admin email:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save admin email.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   const handleUpdatePasscode = async (e: React.FormEvent) => {
@@ -1424,8 +1532,13 @@ export default function AdminDashboardPage() {
       return;
     }
 
-    if (newPasscodeInput.length < 6) {
-      setPasscodeError("New passcode must contain at least 6 characters.");
+    if (newPasscodeInput.length < 10) {
+      setPasscodeError("New passcode must contain at least 10 characters.");
+      return;
+    }
+
+    if (new TextEncoder().encode(newPasscodeInput).byteLength > 72) {
+      setPasscodeError("New passcode must not exceed 72 UTF-8 bytes.");
       return;
     }
 
@@ -1440,10 +1553,11 @@ export default function AdminDashboardPage() {
         setPasscodeError(res.error || "Failed to update passcode.");
         return;
       }
-      setAdminPasscode(newPasscodeInput);
       setCurrentPasscodeInput("");
       setNewPasscodeInput("");
       setConfirmPasscodeInput("");
+      setShowCurrentPasscode(false);
+      setShowNewPasscode(false);
       setPasscodeSuccess("Password updated and encrypted in database!");
       setTimeout(() => setPasscodeSuccess(""), 4000);
       showToast("Admin password updated successfully");
@@ -1452,52 +1566,138 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleToggle2FA = (enable: boolean) => {
+  const handleToggle2FA = async (enable: boolean) => {
+    if (isMutating) return;
     if (!enable) {
+      // Open server-verified disable confirmation form (requires current password + TOTP/recovery code)
+      setIsDisabling2FA((prev) => !prev);
+      setDisable2FAPassword("");
+      setDisable2FACode("");
+      return;
+    }
+
+    setIsMutating(true);
+    try {
+      const res = await beginAdmin2FAEnrollmentAction(adminEmail);
+      if (!res.success || !res.manualSecret || !res.otpauthUri) {
+        showToast(res.error || "Failed to initialize 2FA setup on server.", "error");
+        return;
+      }
+      setTwoFactorSecret(res.manualSecret);
+      setTwoFactorQrCode(res.otpauthUri);
+      setTwoFactorVerifyInput("");
+      setIsSettingUp2FA(true);
+      showToast("2FA enrollment secret generated on server. Enter your 6-digit code to activate.");
+    } catch {
+      showToast("Failed to initialize 2FA setup.", "error");
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirm2FAActivation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isMutating) return;
+    const cleanCode = twoFactorVerifyInput.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      showToast("Please enter a valid 6-digit code from your authenticator app", "error");
+      return;
+    }
+
+    setIsMutating(true);
+    try {
+      const res = await confirmAdmin2FAEnrollmentAction(cleanCode);
+      if (!res.success) {
+        showToast(res.error || "Invalid verification code. Please try again.", "error");
+        return;
+      }
+
+      setTwoFactorEnabled(true);
+      setIsSettingUp2FA(false);
+      // Clear raw TOTP secret from browser memory once activated
+      setTwoFactorSecret("");
+      setTwoFactorQrCode("");
+      setTwoFactorVerifyInput("");
+      const codes = Array.isArray(res.recoveryCodes) ? res.recoveryCodes : [];
+      setBackupCodes(codes);
+      setRecoveryCodesRemaining(codes.length);
+      showToast("Two-Factor Authentication is now ACTIVE! Save your single-use recovery codes now.");
+    } catch {
+      showToast("Unexpected error activating Two-Factor Authentication.", "error");
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleConfirmDisable2FA = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isMutating) return;
+    if (!disable2FAPassword) {
+      showToast("Please enter your current master password to disable 2FA.", "error");
+      return;
+    }
+    if (!disable2FACode.trim()) {
+      showToast("Please enter your 6-digit authenticator code or recovery code.", "error");
+      return;
+    }
+
+    setIsMutating(true);
+    try {
+      const res = await disableAdmin2FAAction(disable2FAPassword, disable2FACode.trim());
+      if (!res.success) {
+        showToast(res.error || "Failed to disable Two-Factor Authentication.", "error");
+        return;
+      }
+
       setTwoFactorEnabled(false);
       setIsSettingUp2FA(false);
-      try {
-        localStorage.setItem("dn_admin_2fa_enabled", "false");
-      } catch {}
-      showToast("Two-Factor Authentication has been disabled");
+      setIsDisabling2FA(false);
+      setDisable2FAPassword("");
+      setDisable2FACode("");
+      setTwoFactorSecret("");
+      setTwoFactorQrCode("");
+      setBackupCodes([]);
+      setRecoveryCodesRemaining(0);
+      showToast("Two-Factor Authentication has been disabled on the server.");
+    } catch {
+      showToast("Unexpected error disabling Two-Factor Authentication.", "error");
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleRegenerateBackupCodes = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!isRegeneratingCodes) {
+      setIsRegeneratingCodes(true);
+      setRegenerateTotpCode("");
+      return;
+    }
+    if (isMutating) return;
+    const cleanCode = regenerateTotpCode.trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      showToast("Enter your current 6-digit authenticator code to regenerate recovery codes.", "error");
       return;
     }
 
-    setIsSettingUp2FA(true);
-    const mockSecret = "JBSWY3DPEHPK3PXP";
-    setTwoFactorSecret(mockSecret);
+    setIsMutating(true);
     try {
-      localStorage.setItem("dn_admin_2fa_secret", mockSecret);
-    } catch {}
-  };
+      const res = await regenerateAdmin2FARecoveryCodesAction(cleanCode);
+      if (!res.success || !Array.isArray(res.recoveryCodes)) {
+        showToast(res.error || "Failed to regenerate recovery codes.", "error");
+        return;
+      }
 
-  const handleConfirm2FAActivation = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!twoFactorVerifyInput.trim()) {
-      showToast("Please enter the 6-digit code from your authenticator app");
-      return;
+      setBackupCodes(res.recoveryCodes);
+      setRecoveryCodesRemaining(res.recoveryCodes.length);
+      setIsRegeneratingCodes(false);
+      setRegenerateTotpCode("");
+      showToast("Emergency recovery codes regenerated on server. Save them now!");
+    } catch {
+      showToast("Unexpected error regenerating recovery codes.", "error");
+    } finally {
+      setIsMutating(false);
     }
-
-    setTwoFactorEnabled(true);
-    setIsSettingUp2FA(false);
-    setTwoFactorVerifyInput("");
-    try {
-      localStorage.setItem("dn_admin_2fa_enabled", "true");
-    } catch {}
-    showToast("Two-Factor Authentication is now ACTIVE!");
-  };
-
-  const handleRegenerateBackupCodes = () => {
-    const newCodes = Array.from({ length: 6 }, () => {
-      const p1 = Math.floor(1000 + Math.random() * 9000);
-      const p2 = Math.floor(1000 + Math.random() * 9000);
-      return `${p1}-${p2}`;
-    });
-    setBackupCodes(newCodes);
-    try {
-      localStorage.setItem("dn_admin_backup_codes", JSON.stringify(newCodes));
-    } catch {}
-    showToast("Emergency backup codes regenerated");
   };
 
   const handleDownloadBackupCodes = () => {
@@ -1557,47 +1757,111 @@ export default function AdminDashboardPage() {
     reader.onload = (ev) => {
       try {
         const parsed = JSON.parse(ev.target?.result as string);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          showToast("Invalid JSON backup file structure", "error");
+          return;
+        }
         const count =
-          (parsed.projects?.length || 0) +
-          (parsed.creators?.length || 0) +
-          (parsed.rentals?.length || 0) +
-          (parsed.hotels?.length || 0) +
-          (parsed.studioServices?.length || 0) +
-          (parsed.buildServices?.length || 0);
+          (Array.isArray(parsed.projects) ? parsed.projects.length : 0) +
+          (Array.isArray(parsed.creators) ? parsed.creators.length : 0) +
+          (Array.isArray(parsed.rentals) ? parsed.rentals.length : 0) +
+          (Array.isArray(parsed.hotels) ? parsed.hotels.length : 0) +
+          (Array.isArray(parsed.studioServices) ? parsed.studioServices.length : 0) +
+          (Array.isArray(parsed.buildServices) ? parsed.buildServices.length : 0) +
+          (Array.isArray(parsed.materials) ? parsed.materials.length : 0) +
+          (Array.isArray(parsed.testimonials) ? parsed.testimonials.length : 0) +
+          (Array.isArray(parsed.partnerBrands) ? parsed.partnerBrands.length : 0) +
+          (Array.isArray(parsed.inquiries) ? parsed.inquiries.length : 0) +
+          (Array.isArray(parsed.incomeRecords) ? parsed.incomeRecords.length : 0);
         setRestorePreviewCount(count);
         setRestoreModalOpen(true);
       } catch {
-        showToast("Invalid JSON backup file structure");
+        showToast("Invalid JSON backup file structure", "error");
       }
     };
     reader.readAsText(file);
   };
 
   const handleExecuteRestore = () => {
-    if (!restoreJsonFile) return;
+    if (!restoreJsonFile || isMutating) return;
     const reader = new FileReader();
     reader.onload = async (ev) => {
+      setIsMutating(true);
       try {
         const data = JSON.parse(ev.target?.result as string);
-        if (data.projects) await updateProjectsWithStorage(data.projects);
-        if (data.creators) await updateCreatorsWithStorage(data.creators);
-        if (data.topCreatorIds) await updateTopCreatorsWithStorage(data.topCreatorIds);
-        if (data.testimonials) await updateTestimonialsWithStorage(data.testimonials);
-        if (data.partnerBrands) await updateBrandsWithStorage(data.partnerBrands);
-        if (data.rentals) await updateRentalsWithStorage(data.rentals);
-        if (data.hotels) await updateHotelsWithStorage(data.hotels);
-        if (data.incomeRecords && data.incomeAuditLogs) updateIncomeWithStorage(data.incomeRecords, data.incomeAuditLogs);
-        if (data.studioServices) await updateStudioServicesWithStorage(data.studioServices);
-        if (data.buildServices) await updateBuildServicesWithStorage(data.buildServices);
-        if (data.materials) await updateMaterialsWithStorage(data.materials);
-        if (data.aboutData) await updateAboutDataWithStorage(data.aboutData);
-        if (data.contactData) await updateContactDataWithStorage(data.contactData);
-        if (data.settings) setSettings(data.settings);
+        const res = await serverRestoreFullBackup(data);
+        if (!res.ok) {
+          showToast(res.error || "Database restore failed. Please check the backup file.", "error");
+          return;
+        }
+
+        if (Array.isArray(data.projects)) await updateProjectsWithStorage(data.projects);
+        if (Array.isArray(data.creators)) updateCreatorsWithStorage(data.creators);
+        if (Array.isArray(data.topCreatorIds)) {
+          const clamped = data.topCreatorIds.slice(0, 5);
+          setTopCreatorIds(clamped);
+          try {
+            localStorage.setItem("dn_top_creators", JSON.stringify(clamped));
+          } catch {}
+        }
+        if (Array.isArray(data.testimonials)) updateTestimonialsWithStorage(data.testimonials);
+        if (Array.isArray(data.partnerBrands)) {
+          setPartnerBrands(data.partnerBrands);
+          try {
+            localStorage.setItem("dn_partner_brands", JSON.stringify(data.partnerBrands));
+          } catch {}
+        }
+        if (Array.isArray(data.rentals)) await updateRentalsWithStorage(data.rentals);
+        if (Array.isArray(data.hotels)) await updateHotelsWithStorage(data.hotels);
+        if (Array.isArray(data.inquiries)) {
+          setInquiries(data.inquiries);
+          try {
+            localStorage.setItem("dn_inquiries", JSON.stringify(data.inquiries));
+          } catch {}
+        }
+        if (Array.isArray(data.incomeRecords)) {
+          const nextLogs = Array.isArray(data.incomeAuditLogs) ? data.incomeAuditLogs : incomeAuditLogs;
+          updateIncomeWithStorage(data.incomeRecords, nextLogs);
+        } else if (Array.isArray(data.incomeAuditLogs)) {
+          updateIncomeWithStorage(incomeRecords, data.incomeAuditLogs);
+        }
+        if (Array.isArray(data.studioServices)) updateStudioServicesWithStorage(data.studioServices);
+        if (Array.isArray(data.buildServices)) updateBuildServicesWithStorage(data.buildServices);
+        if (Array.isArray(data.materials)) {
+          setMaterials(data.materials);
+          try {
+            localStorage.setItem("dn_build_materials", JSON.stringify(data.materials));
+          } catch {}
+        }
+        if (data.aboutData && typeof data.aboutData === "object") {
+          setAboutData(data.aboutData);
+          try {
+            localStorage.setItem("dn_about_data", JSON.stringify(data.aboutData));
+          } catch {}
+        }
+        if (data.contactData && typeof data.contactData === "object") {
+          setContactData(data.contactData);
+          try {
+            localStorage.setItem("dn_contact_details", JSON.stringify(data.contactData));
+          } catch {}
+        }
+        if (data.settings && typeof data.settings === "object") {
+          setSettings(data.settings);
+        }
+
+        bumpClientCacheVersion();
+        try {
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
+
         setRestoreModalOpen(false);
         setRestoreJsonFile(null);
         showToast("Database restored and synchronized successfully from backup file!");
-      } catch {
-        showToast("Error processing restore file");
+      } catch (err) {
+        console.error("Error processing restore file:", err);
+        showToast(err instanceof Error ? err.message : "Error processing restore file", "error");
+      } finally {
+        setIsMutating(false);
       }
     };
     reader.readAsText(restoreJsonFile);
@@ -1626,17 +1890,8 @@ export default function AdminDashboardPage() {
   };
 
   // Safe Date String Parsing to eliminate timezone offset discrepancies
-  const parseDateYMD = (dStr: string) => {
-    if (!dStr) return new Date();
-    const parts = dStr.split("-");
-    if (parts.length === 3) {
-      return new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]), 12, 0, 0);
-    }
-    return new Date(dStr);
-  };
-
   // =========================================================================
-  // DYNAMIC REVENUE & PENDING CALCULATIONS (Synchronized with filters)
+  // DYNAMIC REVENUE & PENDING CALCULATIONS (Synchronized with /admin/transactions via shared helper)
   // =========================================================================
   const {
     filteredIncome,
@@ -1648,13 +1903,8 @@ export default function AdminDashboardPage() {
     thisMonthOverviewTotal,
     totalPendingOverview,
   } = useMemo(() => {
-    const now = new Date();
-    const currentYear = now.getFullYear();
-    const currentMonth = now.getMonth();
-
-    // Current Month Strict Boundaries
-    const startOfCurrentMonth = new Date(currentYear, currentMonth, 1, 0, 0, 0);
-    const endOfCurrentMonth = new Date(currentYear, currentMonth + 1, 0, 23, 59, 59);
+    const { rangeStart: startOfCurrentMonth, rangeEnd: endOfCurrentMonth } =
+      getTimeRangeBounds("this_month");
 
     // Compute month received and total pending for the Overview tab
     let monthOverviewSum = 0;
@@ -1664,62 +1914,20 @@ export default function AdminDashboardPage() {
       if (itemDate >= startOfCurrentMonth && itemDate <= endOfCurrentMonth) {
         monthOverviewSum += item.amount;
       }
-      pendingOverviewSum += (item.pendingAmount || 0);
+      pendingOverviewSum += item.pendingAmount ?? 0;
     });
 
-    // Determine the active date range from incomeTimeFilter
-    let rangeStart = startOfCurrentMonth;
-    let rangeEnd = endOfCurrentMonth;
-    let timeLabel = "This Month";
-
-    if (incomeTimeFilter === "3_months") {
-      rangeStart = new Date(currentYear, currentMonth - 2, 1, 0, 0, 0);
-      rangeEnd = endOfCurrentMonth;
-      timeLabel = "Past 3 Months";
-    } else if (incomeTimeFilter === "6_months") {
-      rangeStart = new Date(currentYear, currentMonth - 5, 1, 0, 0, 0);
-      rangeEnd = endOfCurrentMonth;
-      timeLabel = "Past 6 Months";
-    } else if (incomeTimeFilter === "this_year") {
-      rangeStart = new Date(currentYear, 0, 1, 0, 0, 0);
-      rangeEnd = new Date(currentYear, 11, 31, 23, 59, 59);
-      timeLabel = "This Year";
-    } else if (incomeTimeFilter === "all_time") {
-      rangeStart = new Date(2000, 0, 1);
-      rangeEnd = new Date(2099, 11, 31);
-      timeLabel = "All Time";
-    }
-
-    // Records matching Time Range AND Category (Drives the 3 KPI Boxes)
-    const recordsInScope = incomeRecords.filter((item) => {
-      const itemDate = parseDateYMD(item.date);
-      const inTime = itemDate >= rangeStart && itemDate <= rangeEnd;
-      const inCat = incomeCategoryFilter === "ALL" || item.category === incomeCategoryFilter;
-      return inTime && inCat;
-    });
-
-    const periodRecSum = recordsInScope.reduce((sum, item) => sum + item.amount, 0);
-    const periodPendSum = recordsInScope.reduce((sum, item) => sum + (item.pendingAmount || 0), 0);
-    const periodContractSum = recordsInScope.reduce((sum, item) => sum + (item.totalAmount || item.amount), 0);
-
-    // Dynamic Search & Payment Status Filter (Drives the Transaction List Rows)
-    const matchedRecords = recordsInScope.filter((item) => {
-      let inPayment = true;
-      if (incomePaymentFilter === "PAID") {
-        inPayment = item.paymentStatus === "PAID" || (item.pendingAmount || 0) === 0;
-      } else if (incomePaymentFilter === "PENDING_ONLY") {
-        inPayment = (item.pendingAmount || 0) > 0 || item.paymentStatus === "PARTIAL" || item.paymentStatus === "PENDING";
-      }
-
-      // Dynamic search matching (fuzzy, partial keywords, currency aliases, typos)
-      const targetContent = buildTransactionSearchString(item);
-      const inSearch = dynamicMatch(incomeSearchQuery, targetContent);
-
-      return inPayment && inSearch;
+    const summary = filterFinancialRecords(incomeRecords, {
+      timeFilter: incomeTimeFilter,
+      categoryFilter: incomeCategoryFilter,
+      paymentFilter: incomePaymentFilter,
+      searchQuery: incomeSearchQuery,
     });
 
     // Category breakdown within chosen timeframe
+    const { rangeStart, rangeEnd } = getTimeRangeBounds(incomeTimeFilter);
     const recordsInTimeframe = incomeRecords.filter((item) => {
+      if (incomeTimeFilter === "all_time") return true;
       const itemDate = parseDateYMD(item.date);
       return itemDate >= rangeStart && itemDate <= rangeEnd;
     });
@@ -1737,25 +1945,77 @@ export default function AdminDashboardPage() {
     }));
 
     return {
-      filteredIncome: matchedRecords,
-      periodReceivedTotal: periodRecSum,
-      periodPendingTotal: periodPendSum,
-      periodContractTotal: periodContractSum,
+      filteredIncome: summary.filteredTransactions,
+      periodReceivedTotal: summary.totalReceived,
+      periodPendingTotal: summary.totalPending,
+      periodContractTotal: summary.totalContractValue,
       categoryBreakdown: breakdown.sort((a, b) => b.amount - a.amount),
-      activeTimeframeLabel: timeLabel,
+      activeTimeframeLabel: summary.activeTimeLabel,
       thisMonthOverviewTotal: monthOverviewSum,
       totalPendingOverview: pendingOverviewSum,
     };
   }, [incomeRecords, incomeTimeFilter, incomeCategoryFilter, incomePaymentFilter, incomeSearchQuery]);
 
+  // Helper to run a media upload to Supabase Storage with loading, progress, error & retry support
+  const performSlotUpload = async (
+    slot: string,
+    file: File,
+    folder: string,
+    onSuccess: (publicUrl: string) => void,
+    options?: { allowVideo?: boolean; maxWidth?: number; quality?: number }
+  ) => {
+    setUploadError(null);
+    setUploadingSlot(slot);
+    setUploadProgress(5);
+    const res = await uploadMediaFileToStorage(file, folder, {
+      allowVideo: options?.allowVideo ?? file.type.startsWith("video/"),
+      maxWidth: options?.maxWidth,
+      quality: options?.quality,
+      onProgress: (pct) => setUploadProgress(pct),
+    });
+    setUploadingSlot(null);
+    setUploadProgress(0);
+    if (!res.ok || !res.publicUrl) {
+      const errMsg = res.error || "Media upload failed. Please try again.";
+      setUploadError({
+        slot,
+        message: errMsg,
+        retry: () => {
+          void performSlotUpload(slot, file, folder, onSuccess, options);
+        },
+      });
+      showToast(errMsg, "error");
+      return;
+    }
+    onSuccess(res.publicUrl);
+    showToast("Media uploaded to cloud storage");
+  };
+
   // Handle Save / Add / Edit Income with Pending Calculation
-  const handleSaveIncome = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveIncome = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
-    const receivedAmount = parseFloat(formData.get("amount") as string) || 0;
-    const totalContractValue = parseFloat(formData.get("totalAmount") as string) || receivedAmount;
+    const rawAmountStr = String(formData.get("amount") ?? "").trim();
+    const rawTotalStr = String(formData.get("totalAmount") ?? "").trim();
+    const receivedAmount = Number(rawAmountStr);
+    const totalContractValue = rawTotalStr !== "" ? Number(rawTotalStr) : receivedAmount;
+
+    if (!Number.isFinite(receivedAmount) || receivedAmount < 0) {
+      showToast("Received amount must be a valid non-negative number.", "error");
+      return;
+    }
+    if (!Number.isFinite(totalContractValue) || totalContractValue < 0) {
+      showToast("Total contract value must be a valid non-negative number.", "error");
+      return;
+    }
+    if (totalContractValue < receivedAmount) {
+      showToast("Total deal value cannot be lower than the received amount.", "error");
+      return;
+    }
+
     const pendingAmount = Math.max(0, totalContractValue - receivedAmount);
     
     let paymentStatus: "PAID" | "PARTIAL" | "PENDING" = "PAID";
@@ -1776,78 +2036,97 @@ export default function AdminDashboardPage() {
     const paymentMethod = (formData.get("paymentMethod") as string) || "Bank Transfer";
     const timestamp = getFormattedDateTime();
 
-    if (editingIncome) {
-      // EDIT ACTION
-      const updatedRecord: IncomeRecord = {
-        ...editingIncome,
-        amount: receivedAmount,
-        totalAmount: totalContractValue,
-        pendingAmount,
-        paymentStatus,
-        dueDate,
-        category,
-        clientName,
-        clientPhone,
-        projectDetails,
-        date,
-        paymentMethod,
-      };
+    setIsMutating(true);
+    try {
+      if (editingIncome) {
+        // EDIT ACTION
+        const updatedRecord: IncomeRecord = {
+          ...editingIncome,
+          amount: receivedAmount,
+          totalAmount: totalContractValue,
+          pendingAmount,
+          paymentStatus,
+          dueDate,
+          category,
+          clientName,
+          clientPhone,
+          projectDetails,
+          date,
+          paymentMethod,
+        };
 
-      const updatedList = incomeRecords.map((r) => (r.id === editingIncome.id ? updatedRecord : r));
-      const newLog: IncomeAuditLog = {
-        id: `log_${Date.now()}`,
-        action: "EDITED",
-        description: `Edited entry: ${category} for ${clientName} — Received ${formatINR(receivedAmount)} (Pending: ${formatINR(pendingAmount)})`,
-        timestamp,
-        isoDate: new Date().toISOString(),
-      };
+        const updatedList = incomeRecords.map((r) => (r.id === editingIncome.id ? updatedRecord : r));
+        const newLog: IncomeAuditLog = {
+          id: `log_${Date.now()}`,
+          action: "EDITED",
+          description: `Edited entry: ${category} for ${clientName} — Received ${formatINR(receivedAmount)} (Pending: ${formatINR(pendingAmount)})`,
+          timestamp,
+          isoDate: new Date().toISOString(),
+        };
 
-      updateIncomeWithStorage(updatedList, [newLog, ...incomeAuditLogs]);
-      upsertFinancialRecordInDB(updatedRecord, newLog).catch((err) => console.error("Error saving income to DB:", err));
-      showToast("Transaction updated");
+        const res = await upsertFinancialRecordInDB(updatedRecord, newLog);
+        if (!res.ok) {
+          showToast(res.error || "Failed to update transaction in database.", "error");
+          return;
+        }
 
-      if (viewingIncomeDetail?.id === editingIncome.id) {
-        setViewingIncomeDetail(updatedRecord);
+        updateIncomeWithStorage(updatedList, [newLog, ...incomeAuditLogs]);
+        showToast("Transaction updated");
+
+        if (viewingIncomeDetail?.id === editingIncome.id) {
+          setViewingIncomeDetail(updatedRecord);
+        }
+      } else {
+        // ADD ACTION
+        const newRecord: IncomeRecord = {
+          id: `inc_${Date.now()}`,
+          amount: receivedAmount,
+          totalAmount: totalContractValue,
+          pendingAmount,
+          paymentStatus,
+          dueDate,
+          category,
+          clientName,
+          clientPhone,
+          projectDetails,
+          date,
+          paymentMethod,
+          createdAt: new Date().toISOString(),
+        };
+
+        const newLog: IncomeAuditLog = {
+          id: `log_${Date.now()}`,
+          action: "ADDED",
+          description: `Added ${formatINR(receivedAmount)} for ${category} (Client: ${clientName})${
+            pendingAmount > 0 ? ` with ${formatINR(pendingAmount)} pending` : " (Paid in full)"
+          }`,
+          timestamp,
+          isoDate: new Date().toISOString(),
+        };
+
+        const res = await upsertFinancialRecordInDB(newRecord, newLog);
+        if (!res.ok) {
+          showToast(res.error || "Failed to record transaction in database.", "error");
+          return;
+        }
+
+        updateIncomeWithStorage([newRecord, ...incomeRecords], [newLog, ...incomeAuditLogs]);
+        showToast("New transaction recorded");
       }
-    } else {
-      // ADD ACTION
-      const newRecord: IncomeRecord = {
-        id: `inc_${Date.now()}`,
-        amount: receivedAmount,
-        totalAmount: totalContractValue,
-        pendingAmount,
-        paymentStatus,
-        dueDate,
-        category,
-        clientName,
-        clientPhone,
-        projectDetails,
-        date,
-        paymentMethod,
-        createdAt: new Date().toISOString(),
-      };
 
-      const newLog: IncomeAuditLog = {
-        id: `log_${Date.now()}`,
-        action: "ADDED",
-        description: `Added ${formatINR(receivedAmount)} for ${category} (Client: ${clientName})${
-          pendingAmount > 0 ? ` with ${formatINR(pendingAmount)} pending` : " (Paid in full)"
-        }`,
-        timestamp,
-        isoDate: new Date().toISOString(),
-      };
-
-      updateIncomeWithStorage([newRecord, ...incomeRecords], [newLog, ...incomeAuditLogs]);
-      upsertFinancialRecordInDB(newRecord, newLog).catch((err) => console.error("Error creating income in DB:", err));
-      showToast("New transaction recorded");
+      setIncomeModalOpen(false);
+      setEditingIncome(null);
+    } catch (err) {
+      console.error("Error saving income:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save transaction.", "error");
+    } finally {
+      setIsMutating(false);
     }
-
-    setIncomeModalOpen(false);
-    setEditingIncome(null);
   };
 
   // Handle Delete Income
-  const handleDeleteIncome = (record: IncomeRecord) => {
+  const handleDeleteIncome = async (record: IncomeRecord) => {
+    if (isMutating) return;
     if (confirm(`Delete transaction of ${formatINR(record.amount)} for ${record.clientName}?`)) {
       const timestamp = getFormattedDateTime();
       const updatedList = incomeRecords.filter((r) => r.id !== record.id);
@@ -1859,50 +2138,102 @@ export default function AdminDashboardPage() {
         isoDate: new Date().toISOString(),
       };
 
-      updateIncomeWithStorage(updatedList, [newLog, ...incomeAuditLogs]);
-      deleteFinancialRecordInDB(record.id, newLog).catch((err) => console.error("Error deleting income from DB:", err));
-      showToast("Transaction deleted");
-      if (viewingIncomeDetail?.id === record.id) {
-        setViewingIncomeDetail(null);
+      setIsMutating(true);
+      try {
+        const res = await deleteFinancialRecordInDB(record.id, newLog);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete transaction from database.", "error");
+          return;
+        }
+        updateIncomeWithStorage(updatedList, [newLog, ...incomeAuditLogs]);
+        showToast("Transaction deleted");
+        if (viewingIncomeDetail?.id === record.id) {
+          setViewingIncomeDetail(null);
+        }
+      } catch (err) {
+        console.error("Error deleting income from DB:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete transaction.", "error");
+      } finally {
+        setIsMutating(false);
       }
     }
   };
 
   // Inquiry Status Handler
-  const handleUpdateInquiryStatus = (id: string, newStatus: "NEW" | "IN REVIEW" | "CONTACTED" | "CLOSED") => {
-    const next = inquiries.map((inq) => (inq.id === id ? { ...inq, status: newStatus } : inq));
-    setInquiries(next);
+  const handleUpdateInquiryStatus = async (id: string, newStatus: "NEW" | "IN REVIEW" | "CONTACTED" | "CLOSED") => {
+    if (isMutating) return;
+    setIsMutating(true);
     try {
-      localStorage.setItem("dn_inquiries", JSON.stringify(next));
-      window.dispatchEvent(new Event("storage"));
-    } catch {}
-    updateInquiryStatusInDB(id, newStatus).catch((err) => console.error("Error updating inquiry status in DB:", err));
-    showToast(`Status updated to ${newStatus}`);
-  };
-
-  // Delete Inquiries
-  const handleDeleteInquiry = (id: string) => {
-    if (confirm("Delete this inquiry record?")) {
-      const next = inquiries.filter((inq) => inq.id !== id);
+      const res = await updateInquiryStatusInDB(id, newStatus);
+      if (!res.ok) {
+        showToast(res.error || "Failed to update inquiry status in database.", "error");
+        return;
+      }
+      const next = inquiries.map((inq) => (inq.id === id ? { ...inq, status: newStatus } : inq));
       setInquiries(next);
       try {
         localStorage.setItem("dn_inquiries", JSON.stringify(next));
         window.dispatchEvent(new Event("storage"));
       } catch {}
-      deleteInquiryFromDB(id).catch((err) => console.error("Error deleting inquiry from DB:", err));
-      showToast("Inquiry deleted");
+      showToast(`Status updated to ${newStatus}`);
+    } catch (err) {
+      console.error("Error updating inquiry status in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to update inquiry status.", "error");
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  // Delete Inquiries
+  const handleDeleteInquiry = async (id: string) => {
+    if (isMutating) return;
+    if (confirm("Delete this inquiry record?")) {
+      setIsMutating(true);
+      try {
+        const res = await deleteInquiryFromDB(id);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete inquiry from database.", "error");
+          return;
+        }
+        const next = inquiries.filter((inq) => inq.id !== id);
+        setInquiries(next);
+        try {
+          localStorage.setItem("dn_inquiries", JSON.stringify(next));
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
+        showToast("Inquiry deleted");
+      } catch (err) {
+        console.error("Error deleting inquiry from DB:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete inquiry.", "error");
+      } finally {
+        setIsMutating(false);
+      }
     }
   };
 
   // Delete Portfolio Project
-  const handleDeleteProject = (id: string) => {
+  const handleDeleteProject = async (id: string) => {
+    if (isMutating) return;
     if (confirm("Delete this portfolio project?")) {
-      const updated = projects.filter((p) => p.id !== id);
-      updateProjectsWithStorage(updated);
-      deleteProjectFromDB(id).catch((err) => console.error("Error deleting project from DB:", err));
-      showToast("Portfolio project deleted");
-      if (viewingProjectDetail?.id === id) {
-        setViewingProjectDetail(null);
+      setIsMutating(true);
+      try {
+        const targetProject = projects.find((p) => p.id === id);
+        const res = await deleteProjectFromDB(id, targetProject?.slug);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete project from database.", "error");
+          return;
+        }
+        const updated = projects.filter((p) => p.id !== id);
+        await updateProjectsWithStorage(updated);
+        showToast("Portfolio project deleted");
+        if (viewingProjectDetail?.id === id) {
+          setViewingProjectDetail(null);
+        }
+      } catch (err) {
+        console.error("Error deleting project from DB:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete project.", "error");
+      } finally {
+        setIsMutating(false);
       }
     }
   };
@@ -1911,35 +2242,31 @@ export default function AdminDashboardPage() {
   const handleCoverPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    if (!file.type.startsWith("image/")) {
-      alert("Please upload a valid image file (PNG, JPG, WEBP).");
-      return;
-    }
-
-    const dataUrl = await compressImageFile(file);
-    if (dataUrl) setProjectCoverPhoto(dataUrl);
+    e.target.value = "";
+    await performSlotUpload("project-cover", file, "portfolio/covers", (url) => {
+      setProjectCoverPhoto(url);
+    });
   };
 
   const handleCoverPhotoDrop = async (e: React.DragEvent<HTMLElement>) => {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
-    if (!file || !file.type.startsWith("image/")) return;
-
-    const dataUrl = await compressImageFile(file);
-    if (dataUrl) setProjectCoverPhoto(dataUrl);
+    if (!file) return;
+    await performSlotUpload("project-cover", file, "portfolio/covers", (url) => {
+      setProjectCoverPhoto(url);
+    });
   };
 
   const handleGalleryPhotosUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    const selectedFiles = Array.from(files);
+    e.target.value = "";
 
-    for (const file of Array.from(files)) {
-      if (!file.type.startsWith("image/")) continue;
-      const dataUrl = await compressImageFile(file);
-      if (dataUrl) {
-        setProjectGalleryPhotos((prev) => [...prev, dataUrl]);
-      }
+    for (const file of selectedFiles) {
+      await performSlotUpload("project-gallery", file, "portfolio/gallery", (url) => {
+        setProjectGalleryPhotos((prev) => [...prev, url]);
+      });
     }
   };
 
@@ -1949,11 +2276,9 @@ export default function AdminDashboardPage() {
     if (!files || files.length === 0) return;
 
     for (const file of Array.from(files)) {
-      if (!file.type.startsWith("image/")) continue;
-      const dataUrl = await compressImageFile(file);
-      if (dataUrl) {
-        setProjectGalleryPhotos((prev) => [...prev, dataUrl]);
-      }
+      await performSlotUpload("project-gallery", file, "portfolio/gallery", (url) => {
+        setProjectGalleryPhotos((prev) => [...prev, url]);
+      });
     }
   };
 
@@ -1962,8 +2287,9 @@ export default function AdminDashboardPage() {
   };
 
   // Save or Create Portfolio Project
-  const handleSaveProject = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveProject = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating || uploadingSlot) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -1973,14 +2299,36 @@ export default function AdminDashboardPage() {
       ? projectGalleryPhotos 
       : (editingProject?.gallery && editingProject.gallery.length > 0 ? editingProject.gallery : [coverImage]);
 
+    const titleValue = ((formData.get("title") as string) || "").trim();
+    const rawSlugInput = ((formData.get("slug") as string) || "").trim();
+    const otherProjectSlugs = projects
+      .filter((p) => p.id !== editingProject?.id)
+      .map((p) => p.slug);
+
+    const hasExplicitCustomSlug = editingProject
+      ? Boolean(rawSlugInput) && sanitizeUrlSlug(rawSlugInput, "project") !== editingProject.slug
+      : Boolean(rawSlugInput);
+
+    let resolvedSlug: string;
+    if (hasExplicitCustomSlug) {
+      // Never silently rewrite an administrator's manually selected slug
+      resolvedSlug = sanitizeUrlSlug(rawSlugInput, "project");
+    } else if (editingProject) {
+      // Preserve existing URL slug when editing title without explicitly changing slug
+      resolvedSlug = editingProject.slug;
+    } else {
+      // Auto-generated slug on create: safely deduplicate duplicate titles
+      resolvedSlug = ensureUniqueSlug(titleValue, otherProjectSlugs, "project");
+    }
+
     const projectData: ProjectItem = {
       id: editingProject ? editingProject.id : `p_${Date.now()}`,
-      slug: (formData.get("slug") as string) || (formData.get("title") as string).toLowerCase().replace(/\s+/g, "-"),
-      title: formData.get("title") as string,
+      slug: resolvedSlug,
+      title: titleValue,
       location: formData.get("location") as string,
       categoryTag: (formData.get("categoryTag") as string).toUpperCase(),
       image: coverImage,
-      href: `/portfolio/${(formData.get("slug") as string) || (formData.get("title") as string).toLowerCase().replace(/\s+/g, "-")}`,
+      href: `/portfolio/${resolvedSlug}`,
       year: formData.get("year") as string,
       area: formData.get("area") as string,
       client: formData.get("client") as string,
@@ -1992,25 +2340,44 @@ export default function AdminDashboardPage() {
       gallery: finalGallery,
     };
 
-    if (editingProject) {
-      const updated = projects.map((p) => (p.id === editingProject.id ? projectData : p));
-      updateProjectsWithStorage(updated);
-      upsertProjectInDB(projectData).catch((err) => console.error("Error upserting project in DB:", err));
-      showToast("Portfolio project updated");
-      if (viewingProjectDetail?.id === editingProject.id) {
-        setViewingProjectDetail(projectData);
+    setIsMutating(true);
+    try {
+      const res = await upsertProjectInDB(projectData, editingProject?.slug);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save portfolio project to database.", "error");
+        return;
       }
-    } else {
-      const updated = [projectData, ...projects];
-      updateProjectsWithStorage(updated);
-      upsertProjectInDB(projectData).catch((err) => console.error("Error creating project in DB:", err));
-      showToast("Portfolio project added");
-    }
 
-    setProjectModalOpen(false);
-    setEditingProject(null);
-    setProjectCoverPhoto("");
-    setProjectGalleryPhotos([]);
+      const persistedSlug = res.slug || projectData.slug;
+      const persistedProject: ProjectItem = {
+        ...projectData,
+        slug: persistedSlug,
+        href: `/portfolio/${persistedSlug}`,
+      };
+
+      if (editingProject) {
+        const updated = projects.map((p) => (p.id === editingProject.id ? persistedProject : p));
+        await updateProjectsWithStorage(updated);
+        showToast("Portfolio project updated");
+        if (viewingProjectDetail?.id === editingProject.id) {
+          setViewingProjectDetail(persistedProject);
+        }
+      } else {
+        const updated = [persistedProject, ...projects];
+        await updateProjectsWithStorage(updated);
+        showToast("Portfolio project added");
+      }
+
+      setProjectModalOpen(false);
+      setEditingProject(null);
+      setProjectCoverPhoto("");
+      setProjectGalleryPhotos([]);
+    } catch (err) {
+      console.error("Error saving project in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save portfolio project.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   // Filtered Portfolio Projects (Dynamic multi-attribute search)
@@ -2051,17 +2418,31 @@ export default function AdminDashboardPage() {
   }, [projects, searchQuery, projectCategoryFilter]);
 
   // Studio Services Handlers & Filter
-  const handleDeleteStudioService = (id: string) => {
+  const handleDeleteStudioService = async (id: string) => {
+    if (isMutating) return;
     if (confirm("Delete this studio service card?")) {
-      const next = studioServices.filter((s) => s.id !== id);
-      updateStudioServicesWithStorage(next);
-      deleteStudioServiceFromDB(id).catch((err) => console.error("Error deleting studio service from DB:", err));
-      showToast("Studio service deleted");
+      setIsMutating(true);
+      try {
+        const res = await deleteStudioServiceFromDB(id);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete studio service from database.", "error");
+          return;
+        }
+        const next = studioServices.filter((s) => s.id !== id);
+        updateStudioServicesWithStorage(next);
+        showToast("Studio service deleted");
+      } catch (err) {
+        console.error("Error deleting studio service from DB:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete studio service.", "error");
+      } finally {
+        setIsMutating(false);
+      }
     }
   };
 
-  const handleSaveStudioService = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveStudioService = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -2077,6 +2458,21 @@ export default function AdminDashboardPage() {
       }))
       .filter((s) => s.label && s.value);
 
+    const existingStudioIndex = editingStudioService
+      ? studioServices.findIndex((s) => s.id === editingStudioService.id)
+      : -1;
+    const resolvedStudioOrder = editingStudioService
+      ? typeof editingStudioService.displayOrder === "number"
+        ? editingStudioService.displayOrder
+        : existingStudioIndex >= 0
+        ? existingStudioIndex
+        : undefined
+      : studioServices.reduce(
+          (max, s, idx) =>
+            Math.max(max, typeof s.displayOrder === "number" ? s.displayOrder : idx),
+          -1
+        ) + 1;
+
     const serviceData: StudioServiceDetail = {
       id: editingStudioService ? editingStudioService.id : `studio_${Date.now()}`,
       title: formData.get("title") as string,
@@ -2087,6 +2483,7 @@ export default function AdminDashboardPage() {
       turnaround: formData.get("turnaround") as string,
       priceGuide: formData.get("priceGuide") as string,
       popular: formData.get("popular") === "on",
+      displayOrder: resolvedStudioOrder,
       deliverables:
         deliverables.length > 0
           ? deliverables
@@ -2099,20 +2496,32 @@ export default function AdminDashboardPage() {
             ],
     };
 
-    if (editingStudioService) {
-      const next = studioServices.map((s) => (s.id === editingStudioService.id ? serviceData : s));
-      updateStudioServicesWithStorage(next);
-      upsertStudioServiceInDB(serviceData).catch((err) => console.error("Error updating studio service in DB:", err));
-      showToast("Studio service updated");
-    } else {
-      const next = [serviceData, ...studioServices];
-      updateStudioServicesWithStorage(next);
-      upsertStudioServiceInDB(serviceData).catch((err) => console.error("Error creating studio service in DB:", err));
-      showToast("Studio service added");
-    }
+    setIsMutating(true);
+    try {
+      const res = await upsertStudioServiceInDB(serviceData, resolvedStudioOrder);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save studio service to database.", "error");
+        return;
+      }
 
-    setStudioModalOpen(false);
-    setEditingStudioService(null);
+      if (editingStudioService) {
+        const next = studioServices.map((s) => (s.id === editingStudioService.id ? serviceData : s));
+        updateStudioServicesWithStorage(next);
+        showToast("Studio service updated");
+      } else {
+        const next = [...studioServices, serviceData];
+        updateStudioServicesWithStorage(next);
+        showToast("Studio service added");
+      }
+
+      setStudioModalOpen(false);
+      setEditingStudioService(null);
+    } catch (err) {
+      console.error("Error saving studio service in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save studio service.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   const filteredStudioServices = useMemo(() => {
@@ -2132,17 +2541,31 @@ export default function AdminDashboardPage() {
   }, [studioServices, studioSearchQuery, studioCategoryFilter]);
 
   // Build Services Handlers & Filter
-  const handleDeleteBuildService = (id: string) => {
+  const handleDeleteBuildService = async (id: string) => {
+    if (isMutating) return;
     if (confirm("Delete this build service card?")) {
-      const next = buildServices.filter((s) => s.id !== id);
-      updateBuildServicesWithStorage(next);
-      deleteBuildServiceFromDB(id).catch((err) => console.error("Error deleting build service from DB:", err));
-      showToast("Build service deleted");
+      setIsMutating(true);
+      try {
+        const res = await deleteBuildServiceFromDB(id);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete build service from database.", "error");
+          return;
+        }
+        const next = buildServices.filter((s) => s.id !== id);
+        updateBuildServicesWithStorage(next);
+        showToast("Build service deleted");
+      } catch (err) {
+        console.error("Error deleting build service from DB:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete build service.", "error");
+      } finally {
+        setIsMutating(false);
+      }
     }
   };
 
-  const handleSaveBuildService = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveBuildService = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -2158,6 +2581,21 @@ export default function AdminDashboardPage() {
       }))
       .filter((s) => s.label && s.value);
 
+    const existingBuildIndex = editingBuildService
+      ? buildServices.findIndex((s) => s.id === editingBuildService.id)
+      : -1;
+    const resolvedBuildOrder = editingBuildService
+      ? typeof editingBuildService.displayOrder === "number"
+        ? editingBuildService.displayOrder
+        : existingBuildIndex >= 0
+        ? existingBuildIndex
+        : undefined
+      : buildServices.reduce(
+          (max, s, idx) =>
+            Math.max(max, typeof s.displayOrder === "number" ? s.displayOrder : idx),
+          -1
+        ) + 1;
+
     const serviceData: BuildServiceDetail = {
       id: editingBuildService ? editingBuildService.id : `build_${Date.now()}`,
       title: formData.get("title") as string,
@@ -2167,6 +2605,7 @@ export default function AdminDashboardPage() {
       turnaround: formData.get("turnaround") as string,
       priceGuide: formData.get("priceGuide") as string,
       popular: formData.get("popular") === "on",
+      displayOrder: resolvedBuildOrder,
       deliverables:
         deliverables.length > 0
           ? deliverables
@@ -2177,20 +2616,32 @@ export default function AdminDashboardPage() {
           : editingBuildService?.specs || [],
     };
 
-    if (editingBuildService) {
-      const next = buildServices.map((s) => (s.id === editingBuildService.id ? serviceData : s));
-      updateBuildServicesWithStorage(next);
-      upsertBuildServiceInDB(serviceData).catch((err) => console.error("Error updating build service in DB:", err));
-      showToast("Build service updated");
-    } else {
-      const next = [serviceData, ...buildServices];
-      updateBuildServicesWithStorage(next);
-      upsertBuildServiceInDB(serviceData).catch((err) => console.error("Error creating build service in DB:", err));
-      showToast("Build service added");
-    }
+    setIsMutating(true);
+    try {
+      const res = await upsertBuildServiceInDB(serviceData, resolvedBuildOrder);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save build service to database.", "error");
+        return;
+      }
 
-    setBuildModalOpen(false);
-    setEditingBuildService(null);
+      if (editingBuildService) {
+        const next = buildServices.map((s) => (s.id === editingBuildService.id ? serviceData : s));
+        updateBuildServicesWithStorage(next);
+        showToast("Build service updated");
+      } else {
+        const next = [...buildServices, serviceData];
+        updateBuildServicesWithStorage(next);
+        showToast("Build service added");
+      }
+
+      setBuildModalOpen(false);
+      setEditingBuildService(null);
+    } catch (err) {
+      console.error("Error saving build service in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save build service.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   const filteredBuildServices = useMemo(() => {
@@ -2207,20 +2658,46 @@ export default function AdminDashboardPage() {
     });
   }, [buildServices, buildSearchQuery]);
 
-  // Wholesale Materials Handlers
-  const handleDeleteMaterial = (categoryName: string) => {
-    if (confirm(`Delete wholesale material category "${categoryName}"?`)) {
-      const next = materials.filter((m) => m.category !== categoryName);
-      updateMaterialsWithStorage(next);
-      showToast("Wholesale category deleted");
-      if (viewingMaterial?.category === categoryName) {
-        setViewingMaterial(null);
+  // Wholesale Materials Handlers (Targeted Single-Record Persistence)
+  const handleDeleteMaterial = async (idOrCategory: string, displayLabel?: string) => {
+    if (isMutating) return;
+    const label = displayLabel || idOrCategory;
+    if (confirm(`Delete wholesale material category "${label}"?`)) {
+      setIsMutating(true);
+      try {
+        const res = await deleteMaterialFromDB(idOrCategory);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete building material from database.", "error");
+          return;
+        }
+        const next = materials.filter(
+          (m) => m.id !== idOrCategory && m.category !== idOrCategory
+        );
+        setMaterials(next);
+        try {
+          localStorage.setItem("dn_build_materials", JSON.stringify(next));
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
+        bumpClientCacheVersion();
+        showToast("Wholesale category deleted");
+        if (
+          viewingMaterial &&
+          (viewingMaterial.id === idOrCategory || viewingMaterial.category === idOrCategory)
+        ) {
+          setViewingMaterial(null);
+        }
+      } catch (err) {
+        console.error("Error deleting material:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete material.", "error");
+      } finally {
+        setIsMutating(false);
       }
     }
   };
 
-  const handleSaveMaterial = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveMaterial = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -2230,41 +2707,95 @@ export default function AdminDashboardPage() {
       .map((b) => b.trim())
       .filter(Boolean);
 
+    const existingMatIndex = editingMaterial
+      ? materials.findIndex(
+          (m) =>
+            (editingMaterial.id && m.id === editingMaterial.id) ||
+            m.category === editingMaterial.category
+        )
+      : -1;
+    const resolvedMatOrder = editingMaterial
+      ? typeof editingMaterial.displayOrder === "number"
+        ? editingMaterial.displayOrder
+        : existingMatIndex >= 0
+        ? existingMatIndex
+        : undefined
+      : materials.reduce(
+          (max, m, idx) =>
+            Math.max(max, typeof m.displayOrder === "number" ? m.displayOrder : idx),
+          -1
+        ) + 1;
+
     const categoryData: MaterialCategory = {
+      id: editingMaterial?.id || `mat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       category: (formData.get("category") as string).trim(),
       badge: (formData.get("badge") as string).trim() || "WHOLESALE SOURCING",
       desc: (formData.get("desc") as string).trim(),
       brands: brands.length > 0 ? brands : ["Authorized Mill Partner"],
+      displayOrder: resolvedMatOrder,
     };
 
-    if (editingMaterial) {
-      const next = materials.map((m) =>
-        m.category === editingMaterial.category ? categoryData : m
-      );
-      updateMaterialsWithStorage(next);
-      showToast("Wholesale category updated");
-    } else {
-      const next = [categoryData, ...materials];
-      updateMaterialsWithStorage(next);
-      showToast("Wholesale category added");
-    }
+    setIsMutating(true);
+    try {
+      const res = await upsertMaterialInDB(categoryData, resolvedMatOrder);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save building material to database.", "error");
+        return;
+      }
 
-    setMaterialModalOpen(false);
-    setEditingMaterial(null);
+      const next = editingMaterial
+        ? materials.map((m) =>
+            (editingMaterial.id && m.id === editingMaterial.id) ||
+            m.category === editingMaterial.category
+              ? categoryData
+              : m
+          )
+        : [...materials, categoryData];
+
+      setMaterials(next);
+      try {
+        localStorage.setItem("dn_build_materials", JSON.stringify(next));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      showToast(editingMaterial ? "Wholesale category updated" : "Wholesale category added");
+
+      setMaterialModalOpen(false);
+      setEditingMaterial(null);
+    } catch (err) {
+      console.error("Error saving material:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save building material.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   // Testimonials Handlers & Filters
-  const handleDeleteTestimonial = (id: string) => {
+  const handleDeleteTestimonial = async (id: string) => {
+    if (isMutating) return;
     if (confirm("Delete this client testimonial?")) {
-      const next = testimonials.filter((t) => t.id !== id);
-      updateTestimonialsWithStorage(next);
-      deleteTestimonialFromDB(id).catch((err) => console.error("Error deleting testimonial from DB:", err));
-      showToast("Testimonial deleted");
+      setIsMutating(true);
+      try {
+        const res = await deleteTestimonialFromDB(id);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete testimonial from database.", "error");
+          return;
+        }
+        const next = testimonials.filter((t) => t.id !== id);
+        updateTestimonialsWithStorage(next);
+        showToast("Testimonial deleted");
+      } catch (err) {
+        console.error("Error deleting testimonial from DB:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete testimonial.", "error");
+      } finally {
+        setIsMutating(false);
+      }
     }
   };
 
-  const handleSaveTestimonial = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveTestimonial = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -2287,20 +2818,32 @@ export default function AdminDashboardPage() {
       quote,
     };
 
-    if (editingTestimonial) {
-      const next = testimonials.map((t) => (t.id === editingTestimonial.id ? item : t));
-      updateTestimonialsWithStorage(next);
-      upsertTestimonialInDB(item).catch((err) => console.error("Error updating testimonial in DB:", err));
-      showToast("Testimonial updated");
-    } else {
-      const next = [item, ...testimonials];
-      updateTestimonialsWithStorage(next);
-      upsertTestimonialInDB(item).catch((err) => console.error("Error creating testimonial in DB:", err));
-      showToast("Testimonial added");
-    }
+    setIsMutating(true);
+    try {
+      const res = await upsertTestimonialInDB(item);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save testimonial to database.", "error");
+        return;
+      }
 
-    setTestimonialModalOpen(false);
-    setEditingTestimonial(null);
+      if (editingTestimonial) {
+        const next = testimonials.map((t) => (t.id === editingTestimonial.id ? item : t));
+        updateTestimonialsWithStorage(next);
+        showToast("Testimonial updated");
+      } else {
+        const next = [item, ...testimonials];
+        updateTestimonialsWithStorage(next);
+        showToast("Testimonial added");
+      }
+
+      setTestimonialModalOpen(false);
+      setEditingTestimonial(null);
+    } catch (err) {
+      console.error("Error saving testimonial in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save testimonial.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   const filteredTestimonials = useMemo(() => {
@@ -2315,17 +2858,42 @@ export default function AdminDashboardPage() {
     });
   }, [testimonials, testimonialSearchQuery]);
 
-  // Partner Brands Handlers & Filters
-  const handleDeleteBrand = (name: string) => {
-    if (confirm(`Remove "${name}" from partner brands?`)) {
-      const next = partnerBrands.filter((b) => b.name.toLowerCase() !== name.toLowerCase());
-      updateBrandsWithStorage(next);
-      showToast("Partner brand removed");
+  // Partner Brands Handlers & Filters (Targeted Single-Record Persistence)
+  const handleDeleteBrand = async (idOrName: string, displayName?: string) => {
+    if (isMutating) return;
+    const label = displayName || idOrName;
+    if (confirm(`Remove "${label}" from partner brands?`)) {
+      setIsMutating(true);
+      try {
+        const res = await deletePartnerBrandFromDB(idOrName);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete partner brand from database.", "error");
+          return;
+        }
+        const next = partnerBrands.filter(
+          (b) =>
+            b.id !== idOrName &&
+            b.name.toLowerCase() !== idOrName.toLowerCase()
+        );
+        setPartnerBrands(next);
+        try {
+          localStorage.setItem("dn_partner_brands", JSON.stringify(next));
+          window.dispatchEvent(new Event("storage"));
+        } catch {}
+        bumpClientCacheVersion();
+        showToast("Partner brand removed");
+      } catch (err) {
+        console.error("Error deleting partner brand:", err);
+        showToast(err instanceof Error ? err.message : "Failed to delete partner brand.", "error");
+      } finally {
+        setIsMutating(false);
+      }
     }
   };
 
-  const handleSaveBrand = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveBrand = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -2337,26 +2905,62 @@ export default function AdminDashboardPage() {
       return;
     }
 
+    const existingBrandIndex = editingBrand
+      ? partnerBrands.findIndex(
+          (b) =>
+            (editingBrand.id && b.id === editingBrand.id) ||
+            b.name.toLowerCase() === editingBrand.name.toLowerCase()
+        )
+      : -1;
+    const resolvedBrandOrder = editingBrand
+      ? typeof editingBrand.displayOrder === "number"
+        ? editingBrand.displayOrder
+        : existingBrandIndex >= 0
+        ? existingBrandIndex
+        : undefined
+      : partnerBrands.reduce(
+          (max, b, idx) =>
+            Math.max(max, typeof b.displayOrder === "number" ? b.displayOrder : idx),
+          -1
+        ) + 1;
+
     const item: PartnerBrand = {
-      id: editingBrand?.id || `brand_${Date.now()}`,
+      id: editingBrand?.id || `brand_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name,
       category,
+      displayOrder: resolvedBrandOrder,
     };
 
-    if (editingBrand) {
-      const next = partnerBrands.map((b) =>
-        (b.id && b.id === editingBrand.id) || b.name === editingBrand.name ? item : b
-      );
-      updateBrandsWithStorage(next);
-      showToast("Partner brand updated");
-    } else {
-      const next = [item, ...partnerBrands];
-      updateBrandsWithStorage(next);
-      showToast("Partner brand added");
-    }
+    setIsMutating(true);
+    try {
+      const res = await upsertPartnerBrandInDB(item, resolvedBrandOrder);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save partner brand to database.", "error");
+        return;
+      }
 
-    setBrandModalOpen(false);
-    setEditingBrand(null);
+      const next = editingBrand
+        ? partnerBrands.map((b) =>
+            (b.id && b.id === editingBrand.id) || b.name === editingBrand.name ? item : b
+          )
+        : [...partnerBrands, item];
+
+      setPartnerBrands(next);
+      try {
+        localStorage.setItem("dn_partner_brands", JSON.stringify(next));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+      bumpClientCacheVersion();
+      showToast(editingBrand ? "Partner brand updated" : "Partner brand added");
+
+      setBrandModalOpen(false);
+      setEditingBrand(null);
+    } catch (err) {
+      console.error("Error saving partner brand:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save partner brand.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   const filteredPartnerBrands = useMemo(() => {
@@ -2371,76 +2975,120 @@ export default function AdminDashboardPage() {
   }, [partnerBrands, brandSearchQuery]);
 
   // Creators Handlers & Multi-Field Filter
-  const handleDeleteCreator = (id: string, name: string) => {
+  const handleDeleteCreator = async (id: string, name: string) => {
+    if (isMutating) return;
     if (!confirm(`Are you sure you want to remove ${name} from creators roster?`)) return;
-    const next = creators.filter((c) => c.id !== id);
-    updateCreatorsWithStorage(next);
+    setIsMutating(true);
+    try {
+      const res = await deleteCreatorFromDB(id);
+      if (!res.ok) {
+        showToast(res.error || `Failed to remove ${name} from database.`, "error");
+        return;
+      }
 
-    deleteCreatorFromDB(id).catch((err) => console.error("Error deleting creator from DB:", err));
+      const next = creators.filter((c) => c.id !== id);
+      updateCreatorsWithStorage(next);
 
-    if (topCreatorIds.includes(id)) {
-      updateTopCreatorsWithStorage(topCreatorIds.filter((cid) => cid !== id));
+      if (topCreatorIds.includes(id)) {
+        await updateTopCreatorsWithStorage(topCreatorIds.filter((cid) => cid !== id));
+      }
+      showToast(`${name} removed from roster`);
+      if (viewingCreator?.id === id) setViewingCreator(null);
+    } catch (err) {
+      console.error("Error deleting creator from DB:", err);
+      showToast(err instanceof Error ? err.message : `Failed to remove ${name}.`, "error");
+    } finally {
+      setIsMutating(false);
     }
-    showToast(`${name} removed from roster`);
-    if (viewingCreator?.id === id) setViewingCreator(null);
   };
 
-  const handleRemoveFromTop = (creatorId: string, name?: string) => {
-    const next = topCreatorIds.filter((id) => id !== creatorId);
-    updateTopCreatorsWithStorage(next);
-    showToast(`${name || "Creator"} removed from Top 5 spotlight`);
+  const handleRemoveFromTop = async (creatorId: string, name?: string) => {
+    if (isMutating) return;
+    setIsMutating(true);
+    try {
+      const next = topCreatorIds.filter((id) => id !== creatorId);
+      const ok = await updateTopCreatorsWithStorage(next);
+      if (!ok) return;
+      showToast(`${name || "Creator"} removed from Top 5 spotlight`);
+    } finally {
+      setIsMutating(false);
+    }
   };
 
-  const handleAssignToTopSpot = (spotIndex: number, newCreatorId: string) => {
-    const newIds = [...topCreatorIds];
-    const existingIndex = newIds.indexOf(newCreatorId);
-    if (existingIndex !== -1 && existingIndex !== spotIndex) {
-      newIds.splice(existingIndex, 1);
+  const handleAssignToTopSpot = async (spotIndex: number, newCreatorId: string) => {
+    if (isMutating) return;
+    setIsMutating(true);
+    try {
+      const newIds = [...topCreatorIds];
+      const existingIndex = newIds.indexOf(newCreatorId);
+      if (existingIndex !== -1 && existingIndex !== spotIndex) {
+        newIds.splice(existingIndex, 1);
+      }
+      newIds[spotIndex] = newIds[spotIndex] !== undefined ? newCreatorId : newCreatorId;
+      newIds[spotIndex] = newCreatorId;
+      const filtered = newIds.filter(Boolean).slice(0, 5);
+      const ok = await updateTopCreatorsWithStorage(filtered);
+      if (!ok) return;
+      const creatorName = creators.find((c) => c.id === newCreatorId)?.name || "Creator";
+      showToast(`${creatorName} assigned to Spot #${spotIndex + 1}`);
+    } finally {
+      setIsMutating(false);
     }
-    newIds[spotIndex] = newCreatorId;
-    const filtered = newIds.filter(Boolean).slice(0, 5);
-    updateTopCreatorsWithStorage(filtered);
-    const creatorName = creators.find((c) => c.id === newCreatorId)?.name || "Creator";
-    showToast(`${creatorName} assigned to Spot #${spotIndex + 1}`);
   };
 
-  const handleSwapTopSpot = (slotIndex: number, newCreatorId: string) => {
-    const newIds = [...topCreatorIds];
-    const existingIndex = newIds.indexOf(newCreatorId);
-    if (existingIndex !== -1) {
-      const temp = newIds[slotIndex];
-      newIds[slotIndex] = newCreatorId;
-      newIds[existingIndex] = temp;
-    } else {
-      newIds[slotIndex] = newCreatorId;
+  const handleSwapTopSpot = async (slotIndex: number, newCreatorId: string) => {
+    if (isMutating) return;
+    setIsMutating(true);
+    try {
+      const newIds = [...topCreatorIds];
+      const existingIndex = newIds.indexOf(newCreatorId);
+      if (existingIndex !== -1) {
+        const temp = newIds[slotIndex];
+        newIds[slotIndex] = newCreatorId;
+        newIds[existingIndex] = temp;
+      } else {
+        newIds[slotIndex] = newCreatorId;
+      }
+      const ok = await updateTopCreatorsWithStorage(newIds.filter(Boolean).slice(0, 5));
+      if (!ok) return;
+      const creatorName = creators.find((c) => c.id === newCreatorId)?.name || "Creator";
+      showToast(`Spot #${slotIndex + 1} updated to ${creatorName}`);
+    } finally {
+      setIsMutating(false);
     }
-    updateTopCreatorsWithStorage(newIds.filter(Boolean).slice(0, 5));
-    const creatorName = creators.find((c) => c.id === newCreatorId)?.name || "Creator";
-    showToast(`Spot #${slotIndex + 1} updated to ${creatorName}`);
   };
 
   const handleCreatorAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const dataUrl = await compressImageFile(file, 600, 0.85);
-    if (dataUrl) setCreatorAvatar(dataUrl);
+    e.target.value = "";
+    await performSlotUpload(
+      "creator-avatar",
+      file,
+      "creators/avatars",
+      (url) => {
+        setCreatorAvatar(url);
+      },
+      { maxWidth: 600, quality: 0.85 }
+    );
   };
 
   const handleCreatorMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.target.value = "";
     if (file.type.startsWith("video/")) {
       setCreatorMediaType("video");
-      const reader = new FileReader();
-      reader.onload = (loadEvent) => {
-        const dataUrl = loadEvent.target?.result as string;
-        if (dataUrl) setCreatorShowcaseMedia(dataUrl);
-      };
-      reader.readAsDataURL(file);
+      await performSlotUpload("creator-media", file, "creators/videos", (url) => {
+        setCreatorShowcaseMedia(url);
+      });
     } else if (file.type.startsWith("image/")) {
       setCreatorMediaType("image");
-      const dataUrl = await compressImageFile(file);
-      if (dataUrl) setCreatorShowcaseMedia(dataUrl);
+      await performSlotUpload("creator-media", file, "creators/showcase", (url) => {
+        setCreatorShowcaseMedia(url);
+      });
+    } else {
+      showToast("Unsupported file format. Please select a valid image or video file.", "error");
     }
   };
 
@@ -2450,21 +3098,45 @@ export default function AdminDashboardPage() {
     if (!file) return;
     if (file.type.startsWith("video/")) {
       setCreatorMediaType("video");
-      const reader = new FileReader();
-      reader.onload = (loadEvent) => {
-        const dataUrl = loadEvent.target?.result as string;
-        if (dataUrl) setCreatorShowcaseMedia(dataUrl);
-      };
-      reader.readAsDataURL(file);
+      await performSlotUpload("creator-media", file, "creators/videos", (url) => {
+        setCreatorShowcaseMedia(url);
+      });
     } else if (file.type.startsWith("image/")) {
       setCreatorMediaType("image");
-      const dataUrl = await compressImageFile(file);
-      if (dataUrl) setCreatorShowcaseMedia(dataUrl);
+      await performSlotUpload("creator-media", file, "creators/showcase", (url) => {
+        setCreatorShowcaseMedia(url);
+      });
+    } else {
+      showToast("Unsupported file format. Please drop a valid image or video file.", "error");
     }
   };
 
-  const handleSaveCreator = (e: React.FormEvent<HTMLFormElement>) => {
+  // Sync controlled Creator modal draft arrays and media state whenever opening for Create or Edit
+  useEffect(() => {
+    if (!creatorModalOpen) return;
+    setCreatorAvatar("");
+    setCreatorShowcaseMedia("");
+    setCreatorMediaType(editingCreator?.videoPreviewUrl ? "video" : "image");
+    setCreatorDraftPackages(
+      editingCreator?.packages && editingCreator.packages.length > 0
+        ? editingCreator.packages.map((p) => ({ ...p }))
+        : [{ title: "", deliverables: "", priceEstimate: "", turnaround: "" }]
+    );
+    setCreatorDraftCaseStudies(
+      editingCreator?.caseStudies && editingCreator.caseStudies.length > 0
+        ? editingCreator.caseStudies.map((cs) => ({ ...cs }))
+        : []
+    );
+    setCreatorDraftTopLocations(
+      editingCreator?.demographics?.topLocations && editingCreator.demographics.topLocations.length > 0
+        ? editingCreator.demographics.topLocations.map((loc) => ({ ...loc }))
+        : []
+    );
+  }, [creatorModalOpen, editingCreator]);
+
+  const handleSaveCreator = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating || uploadingSlot) return;
     const form = e.currentTarget;
     const formData = new FormData(form);
 
@@ -2497,59 +3169,61 @@ export default function AdminDashboardPage() {
       .map((t) => t.trim())
       .filter(Boolean);
 
-    // Parse packages
-    const pkg1Title = ((formData.get("pkg1Title") as string) || "").trim();
-    const pkg1Deliverables = ((formData.get("pkg1Deliverables") as string) || "").trim();
-    const pkg1Price = ((formData.get("pkg1Price") as string) || "").trim();
-    const pkg1Turnaround = ((formData.get("pkg1Turnaround") as string) || "").trim();
+    // Parse all commercial packages without truncating existing packages
+    const startingRateStr = ((formData.get("startingRate") as string) || "₹15,000").trim();
+    const packages: CreatorRatePackage[] = creatorDraftPackages
+      .map((pkg) => ({
+        title: (pkg.title || "").trim(),
+        deliverables: (pkg.deliverables || "").trim(),
+        priceEstimate: (pkg.priceEstimate || "").trim(),
+        turnaround: (pkg.turnaround || "").trim(),
+      }))
+      .filter((pkg) => pkg.title || pkg.priceEstimate || pkg.deliverables)
+      .map((pkg) => ({
+        title: pkg.title || "Standard Dedicated 4K Reel",
+        deliverables: pkg.deliverables || "1x High-Retention 4K Reel + 2x Stories",
+        priceEstimate: pkg.priceEstimate || startingRateStr || "₹15,000",
+        turnaround: pkg.turnaround || "3 Days",
+      }));
 
-    const pkg2Title = ((formData.get("pkg2Title") as string) || "").trim();
-    const pkg2Deliverables = ((formData.get("pkg2Deliverables") as string) || "").trim();
-    const pkg2Price = ((formData.get("pkg2Price") as string) || "").trim();
-    const pkg2Turnaround = ((formData.get("pkg2Turnaround") as string) || "").trim();
+    // Parse editable audience topLocations
+    const normalizedTopLocations = creatorDraftTopLocations
+      .map((loc) => ({
+        name: (loc.name || "").trim(),
+        percentage: Math.max(0, Math.min(100, Number(loc.percentage) || 0)),
+      }))
+      .filter((loc) => loc.name.length > 0);
 
-    const packages: CreatorRatePackage[] = [];
-    if (pkg1Title || pkg1Price) {
-      packages.push({
-        title: pkg1Title || "Standard Dedicated 4K Reel",
-        deliverables: pkg1Deliverables || "1x High-Retention 4K Reel + 2x Stories",
-        priceEstimate: pkg1Price || (formData.get("startingRate") as string) || "₹15,000",
-        turnaround: pkg1Turnaround || "3 Days",
-      });
-    }
-    if (pkg2Title || pkg2Price) {
-      packages.push({
-        title: pkg2Title || "Full Campaign Suite",
-        deliverables: pkg2Deliverables || "3x Reels + Whitelist Ad Rights (30d)",
-        priceEstimate: pkg2Price || "₹40,000",
-        turnaround: pkg2Turnaround || "7 Days",
-      });
-    }
-
-    // Demographics
     const demographics: CreatorDemographics = {
       ageGroup: ((formData.get("ageGroup") as string) || "").trim() || editingCreator?.demographics?.ageGroup || "75% 18–34",
       genderSplit: ((formData.get("genderSplit") as string) || "").trim() || editingCreator?.demographics?.genderSplit || "50% M / 50% F",
-      topLocations: editingCreator?.demographics?.topLocations || [
-        { name: "India", percentage: 55 },
-        { name: "United States", percentage: 25 },
-        { name: "United Kingdom", percentage: 20 },
-      ],
+      topLocations:
+        normalizedTopLocations.length > 0
+          ? normalizedTopLocations
+          : editingCreator
+          ? []
+          : [
+              { name: "India", percentage: 55 },
+              { name: "United States", percentage: 25 },
+              { name: "United Kingdom", percentage: 20 },
+            ],
     };
 
-    // Case Studies
-    const csBrand = ((formData.get("csBrand") as string) || "").trim();
-    const csCampaign = ((formData.get("csCampaign") as string) || "").trim();
-    const csMetric = ((formData.get("csMetric") as string) || "").trim();
-    const caseStudies: CreatorCaseStudy[] = editingCreator?.caseStudies ? [...editingCreator.caseStudies] : [];
-    if (csBrand && csMetric) {
-      caseStudies.unshift({
-        brand: csBrand,
-        campaign: csCampaign || "Featured Campaign",
-        metric: csMetric,
-        thumbnail: avatar,
-      });
-    }
+    // Parse case studies in-place without duplicating entries or overwriting existing thumbnails
+    const caseStudies: CreatorCaseStudy[] = creatorDraftCaseStudies
+      .map((cs) => ({
+        brand: (cs.brand || "").trim(),
+        campaign: (cs.campaign || "").trim(),
+        metric: (cs.metric || "").trim(),
+        thumbnail: (cs.thumbnail || "").trim(),
+      }))
+      .filter((cs) => cs.brand || cs.metric || cs.campaign)
+      .map((cs) => ({
+        brand: cs.brand || "Featured Brand",
+        campaign: cs.campaign || "Featured Campaign",
+        metric: cs.metric || "High Impact Campaign",
+        thumbnail: cs.thumbnail || avatar,
+      }));
 
     const creatorData: Creator = {
       id: editingCreator ? editingCreator.id : `creator_${Date.now()}`,
@@ -2570,47 +3244,69 @@ export default function AdminDashboardPage() {
       engagementRate: parseFloat((formData.get("engagementRate") as string) || "5.0") || 5.0,
       followersCount: ((formData.get("followersCount") as string) || "50K").trim(),
       avgViews: ((formData.get("avgViews") as string) || "25K").trim(),
-      startingRate: ((formData.get("startingRate") as string) || "₹15,000").trim(),
+      startingRate: startingRateStr,
       turnaroundDays: parseInt((formData.get("turnaroundDays") as string) || "3", 10) || 3,
       bio: ((formData.get("bio") as string) || "").trim(),
       pastBrands: pastBrands.length > 0 ? pastBrands : editingCreator?.pastBrands || ["Independent Creator"],
       tags: tags.length > 0 ? tags : editingCreator?.tags || ["Reels", "Visuals"],
       demographics,
-      caseStudies: caseStudies.length > 0 ? caseStudies : (editingCreator?.caseStudies || [
-        {
-          brand: "Featured Launch",
-          campaign: "Creator Spotlight Campaign",
-          metric: "1.2M Views • High ROAS",
-          thumbnail: avatar,
-        },
-      ]),
-      packages: packages.length > 0 ? packages : editingCreator?.packages || [
-        {
-          title: "Standard Dedicated 4K Reel",
-          deliverables: "1x High-Retention 4K Reel + 2x Stories",
-          priceEstimate: (formData.get("startingRate") as string) || "₹15,000",
-          turnaround: "3 Days",
-        },
-      ],
+      caseStudies:
+        caseStudies.length > 0
+          ? caseStudies
+          : editingCreator
+          ? []
+          : [
+              {
+                brand: "Featured Launch",
+                campaign: "Creator Spotlight Campaign",
+                metric: "1.2M Views • High ROAS",
+                thumbnail: avatar,
+              },
+            ],
+      packages:
+        packages.length > 0
+          ? packages
+          : editingCreator
+          ? []
+          : [
+              {
+                title: "Standard Dedicated 4K Reel",
+                deliverables: "1x High-Retention 4K Reel + 2x Stories",
+                priceEstimate: startingRateStr || "₹15,000",
+                turnaround: "3 Days",
+              },
+            ],
       featuredInHero: formData.get("featuredInHero") === "on",
     };
 
-    if (editingCreator) {
-      const next = creators.map((c) => (c.id === editingCreator.id ? creatorData : c));
-      updateCreatorsWithStorage(next);
-      upsertCreatorInDB(creatorData).catch((err) => console.error("Error updating creator in DB:", err));
-      showToast("Creator profile updated");
-    } else {
-      const next = [creatorData, ...creators];
-      updateCreatorsWithStorage(next);
-      upsertCreatorInDB(creatorData).catch((err) => console.error("Error creating creator in DB:", err));
-      showToast("Creator added to roster");
-    }
+    setIsMutating(true);
+    try {
+      const res = await upsertCreatorInDB(creatorData);
+      if (!res.ok) {
+        showToast(res.error || "Failed to save creator profile to database.", "error");
+        return;
+      }
 
-    setCreatorModalOpen(false);
-    setEditingCreator(null);
-    setCreatorAvatar("");
-    setCreatorShowcaseMedia("");
+      if (editingCreator) {
+        const next = creators.map((c) => (c.id === editingCreator.id ? creatorData : c));
+        updateCreatorsWithStorage(next);
+        showToast("Creator profile updated");
+      } else {
+        const next = [creatorData, ...creators];
+        updateCreatorsWithStorage(next);
+        showToast("Creator added to roster");
+      }
+
+      setCreatorModalOpen(false);
+      setEditingCreator(null);
+      setCreatorAvatar("");
+      setCreatorShowcaseMedia("");
+    } catch (err) {
+      console.error("Error saving creator in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save creator profile.", "error");
+    } finally {
+      setIsMutating(false);
+    }
   };
 
   const filteredCreators = useMemo(() => {
@@ -2632,16 +3328,19 @@ export default function AdminDashboardPage() {
   const handleStayPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const dataUrl = await compressImageFile(file);
-    if (dataUrl) setStayPhoto(dataUrl);
+    e.target.value = "";
+    await performSlotUpload("stay-photo", file, "stays", (url) => {
+      setStayPhoto(url);
+    });
   };
 
   const handleStayPhotoDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    const dataUrl = await compressImageFile(file);
-    if (dataUrl) setStayPhoto(dataUrl);
+    await performSlotUpload("stay-photo", file, "stays", (url) => {
+      setStayPhoto(url);
+    });
   };
 
   // Unified Stay Items Memo
@@ -2683,12 +3382,13 @@ export default function AdminDashboardPage() {
   }, [rentals, hotels, stayFilter, staySearchQuery]);
 
   // Save / Update Stay Property Handler
-  const handleSaveStayProperty = (e: React.FormEvent<HTMLFormElement>) => {
+  const handleSaveStayProperty = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isMutating || uploadingSlot) return;
     const formData = new FormData(e.currentTarget);
     const title = ((formData.get("title") as string) || "").trim();
     if (!title) {
-      showToast("Please enter a property title");
+      showToast("Please enter a property title", "error");
       return;
     }
 
@@ -2708,196 +3408,304 @@ export default function AdminDashboardPage() {
       imageUrl ||
       (editingStayProperty ? editingStayProperty.item.image : "https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?w=800&auto=format&fit=crop&q=80");
 
-    if (stayModalType === "rental") {
-      const locality = ((formData.get("locality") as string) || `${city}, Assam`).trim();
-      const propertyType = ((formData.get("propertyType") as string) || `${bedrooms} BHK Apartment`).trim();
-      const monthlyRent = parseInt((formData.get("monthlyRent") as string) || "20000", 10) || 20000;
-      const securityDeposit = parseInt((formData.get("securityDeposit") as string) || `${monthlyRent * 2}`, 10) || monthlyRent * 2;
-      const carpetAreaSqFt = parseInt((formData.get("carpetAreaSqFt") as string) || "1200", 10) || 1200;
-      const furnishing = (formData.get("furnishing") as string) || stayFurnishing || "Fully Furnished";
+    setIsMutating(true);
+    try {
+      if (stayModalType === "rental") {
+        const locality = ((formData.get("locality") as string) || `${city}, Assam`).trim();
+        const propertyType = ((formData.get("propertyType") as string) || `${bedrooms} BHK Apartment`).trim();
+        const monthlyRent = parseInt((formData.get("monthlyRent") as string) || "20000", 10) || 20000;
+        const securityDeposit = parseInt((formData.get("securityDeposit") as string) || `${monthlyRent * 2}`, 10) || monthlyRent * 2;
+        const carpetAreaSqFt = parseInt((formData.get("carpetAreaSqFt") as string) || "1200", 10) || 1200;
+        const furnishing = (formData.get("furnishing") as string) || stayFurnishing || "Fully Furnished";
 
-      const rentalData: RentalProperty = {
-        id:
-          editingStayProperty && editingStayProperty.kind === "rental"
-            ? editingStayProperty.item.id
-            : `rent-${Date.now()}`,
-        slug:
+        const otherRentalSlugs = rentals
+          .filter((r) => !(editingStayProperty?.kind === "rental" && r.id === editingStayProperty.item.id))
+          .map((r) => r.slug);
+        const rentalSlug =
           editingStayProperty && editingStayProperty.kind === "rental"
             ? editingStayProperty.item.slug
-            : title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || `rental-${Date.now()}`,
-        title,
-        locality,
-        city,
-        propertyType,
-        monthlyRent,
-        securityDeposit,
-        carpetAreaSqFt,
-        bedrooms,
-        bathrooms,
-        furnishing,
-        image,
-        amenities: amenities.length > 0 ? amenities : ["Covered Car Parking", "24/7 Power Backup", "Gated Security", "24-Hour Water"],
-        description: description || `Premium ${propertyType} with modern fixtures and high accessibility in ${locality}.`,
-      };
+            : ensureUniqueSlug(title, otherRentalSlugs, "rental");
 
-      if (editingStayProperty) {
-        if (editingStayProperty.kind === "rental") {
-          const next = rentals.map((r) => (r.id === editingStayProperty.item.id ? rentalData : r));
-          updateRentalsWithStorage(next);
-          upsertStayRentalInDB(rentalData).catch((err) => console.error("Error updating rental in DB:", err));
+        const rentalData: RentalProperty = {
+          id:
+            editingStayProperty && editingStayProperty.kind === "rental"
+              ? editingStayProperty.item.id
+              : `rent-${Date.now()}`,
+          slug: rentalSlug,
+          title,
+          locality,
+          city,
+          propertyType,
+          monthlyRent,
+          securityDeposit,
+          carpetAreaSqFt,
+          bedrooms,
+          bathrooms,
+          furnishing,
+          image,
+          amenities: amenities.length > 0 ? amenities : ["Covered Car Parking", "24/7 Power Backup", "Gated Security", "24-Hour Water"],
+          description: description || `Premium ${propertyType} with modern fixtures and high accessibility in ${locality}.`,
+        };
+
+        if (editingStayProperty) {
+          if (editingStayProperty.kind === "rental") {
+            const res = await upsertStayRentalInDB(rentalData);
+            if (!res.ok) {
+              showToast(res.error || "Failed to update rental property in database.", "error");
+              return;
+            }
+            const persistedRental = { ...rentalData, slug: res.slug || rentalData.slug };
+            const next = rentals.map((r) => (r.id === editingStayProperty.item.id ? persistedRental : r));
+            await updateRentalsWithStorage(next);
+          } else {
+            // Converted from hotel to rental — roll back new rental if old hotel deletion fails
+            const upsertRes = await upsertStayRentalInDB(rentalData);
+            if (!upsertRes.ok) {
+              showToast(upsertRes.error || "Failed to save converted rental in database.", "error");
+              return;
+            }
+            const delRes = await deleteStayHotelFromDB(editingStayProperty.item.id);
+            if (!delRes.ok) {
+              let rollbackSucceeded = false;
+              let rollbackErrorDetail = "";
+              try {
+                const rollbackRes = await deleteStayRentalFromDB(rentalData.id);
+                rollbackSucceeded = Boolean(rollbackRes?.ok);
+                if (!rollbackSucceeded) {
+                  rollbackErrorDetail = rollbackRes?.error || "Rollback delete failed.";
+                }
+              } catch (rollbackErr) {
+                rollbackSucceeded = false;
+                rollbackErrorDetail =
+                  rollbackErr instanceof Error ? rollbackErr.message : "Unexpected rollback error.";
+              }
+
+              if (rollbackSucceeded) {
+                showToast(
+                  `Conversion rolled back: failed to remove previous hotel "${editingStayProperty.item.title}" (${editingStayProperty.item.id}). ${delRes.error || ""}`.trim(),
+                  "error"
+                );
+              } else {
+                showToast(
+                  `CRITICAL: Conversion failed and rollback also failed (${rollbackErrorDetail}). Both original hotel "${editingStayProperty.item.title}" (${editingStayProperty.item.id}) and new rental (${rentalData.id}) may exist. Syncing database state...`,
+                  "error"
+                );
+                try {
+                  bumpClientCacheVersion();
+                  const [freshRentals, freshHotels] = await Promise.all([
+                    getStayRentalsFromDB(),
+                    getStayHotelsFromDB(),
+                  ]);
+                  if (freshRentals !== null) await updateRentalsWithStorage(freshRentals);
+                  if (freshHotels !== null) await updateHotelsWithStorage(freshHotels);
+                } catch (syncErr) {
+                  console.error("Failed to resync stays after rollback failure:", syncErr);
+                }
+              }
+              return;
+            }
+            const persistedRental = { ...rentalData, slug: upsertRes.slug || rentalData.slug };
+            const nextHotels = hotels.filter((h) => h.id !== editingStayProperty.item.id);
+            await updateHotelsWithStorage(nextHotels);
+            const nextRentals = [persistedRental, ...rentals];
+            await updateRentalsWithStorage(nextRentals);
+          }
+          showToast("Rental property updated");
         } else {
-          // Converted from hotel to rental
-          const nextHotels = hotels.filter((h) => h.id !== editingStayProperty.item.id);
-          updateHotelsWithStorage(nextHotels);
-          deleteStayHotelFromDB(editingStayProperty.item.id).catch((err) => console.error(err));
-          const nextRentals = [rentalData, ...rentals];
-          updateRentalsWithStorage(nextRentals);
-          upsertStayRentalInDB(rentalData).catch((err) => console.error("Error saving converted rental in DB:", err));
+          const res = await upsertStayRentalInDB(rentalData);
+          if (!res.ok) {
+            showToast(res.error || "Failed to create rental property in database.", "error");
+            return;
+          }
+          const persistedRental = { ...rentalData, slug: res.slug || rentalData.slug };
+          const next = [persistedRental, ...rentals];
+          await updateRentalsWithStorage(next);
+          showToast("Rental property added");
         }
-        showToast("Rental property updated");
       } else {
-        const next = [rentalData, ...rentals];
-        updateRentalsWithStorage(next);
-        upsertStayRentalInDB(rentalData).catch((err) => console.error("Error creating rental in DB:", err));
-        showToast("Rental property added");
-      }
-    } else {
-      const location = ((formData.get("location") as string) || `${city}, Assam`).trim();
-      const category = (formData.get("category") as string) || stayCategory || "Vacation Home";
-      const tag = ((formData.get("tag") as string) || "FEATURED STAY").trim();
-      const pricePerNight = parseInt((formData.get("pricePerNight") as string) || "5000", 10) || 5000;
-      const rating = parseFloat((formData.get("rating") as string) || "4.9") || 4.9;
-      const reviewsCount = parseInt((formData.get("reviewsCount") as string) || "24", 10) || 24;
-      const guests = parseInt((formData.get("guests") as string) || "4", 10) || 4;
+        const location = ((formData.get("location") as string) || `${city}, Assam`).trim();
+        const category = (formData.get("category") as string) || stayCategory || "Vacation Home";
+        const tag = ((formData.get("tag") as string) || "FEATURED STAY").trim();
+        const pricePerNight = parseInt((formData.get("pricePerNight") as string) || "5000", 10) || 5000;
+        const rating = parseFloat((formData.get("rating") as string) || "4.9") || 4.9;
+        const reviewsCount = parseInt((formData.get("reviewsCount") as string) || "24", 10) || 24;
+        const guests = parseInt((formData.get("guests") as string) || "4", 10) || 4;
 
-      const hotelData: StayProperty = {
-        id:
-          editingStayProperty && editingStayProperty.kind === "hotel"
-            ? editingStayProperty.item.id
-            : `stay-${Date.now()}`,
-        slug:
+        const otherHotelSlugs = hotels
+          .filter((h) => !(editingStayProperty?.kind === "hotel" && h.id === editingStayProperty.item.id))
+          .map((h) => h.slug);
+        const hotelSlug =
           editingStayProperty && editingStayProperty.kind === "hotel"
             ? editingStayProperty.item.slug
-            : title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || `stay-${Date.now()}`,
-        title,
-        location,
-        city,
-        category,
-        pricePerNight,
-        rating,
-        reviewsCount,
-        image,
-        tag,
-        guests,
-        bedrooms,
-        bathrooms,
-        amenities: amenities.length > 0 ? amenities : ["Panoramic Hill Views", "High-speed WiFi", "Artisan Coffee Bar", "Assamese Breakfast Included"],
-        description: description || `Architect-designed boutique ${category.toLowerCase()} situated in ${location}.`,
-      };
+            : ensureUniqueSlug(title, otherHotelSlugs, "stay");
 
-      if (editingStayProperty) {
-        if (editingStayProperty.kind === "hotel") {
-          const next = hotels.map((h) => (h.id === editingStayProperty.item.id ? hotelData : h));
-          updateHotelsWithStorage(next);
-          upsertStayHotelInDB(hotelData).catch((err) => console.error("Error updating hotel in DB:", err));
+        const hotelData: StayProperty = {
+          id:
+            editingStayProperty && editingStayProperty.kind === "hotel"
+              ? editingStayProperty.item.id
+              : `stay-${Date.now()}`,
+          slug: hotelSlug,
+          title,
+          location,
+          city,
+          category,
+          pricePerNight,
+          rating,
+          reviewsCount,
+          image,
+          tag,
+          guests,
+          bedrooms,
+          bathrooms,
+          amenities: amenities.length > 0 ? amenities : ["Panoramic Hill Views", "High-speed WiFi", "Artisan Coffee Bar", "Assamese Breakfast Included"],
+          description: description || `Architect-designed boutique ${category.toLowerCase()} situated in ${location}.`,
+        };
+
+        if (editingStayProperty) {
+          if (editingStayProperty.kind === "hotel") {
+            const res = await upsertStayHotelInDB(hotelData);
+            if (!res.ok) {
+              showToast(res.error || "Failed to update hotel listing in database.", "error");
+              return;
+            }
+            const persistedHotel = { ...hotelData, slug: res.slug || hotelData.slug };
+            const next = hotels.map((h) => (h.id === editingStayProperty.item.id ? persistedHotel : h));
+            await updateHotelsWithStorage(next);
+          } else {
+            // Converted from rental to hotel — roll back new hotel if old rental deletion fails
+            const upsertRes = await upsertStayHotelInDB(hotelData);
+            if (!upsertRes.ok) {
+              showToast(upsertRes.error || "Failed to save converted hotel in database.", "error");
+              return;
+            }
+            const delRes = await deleteStayRentalFromDB(editingStayProperty.item.id);
+            if (!delRes.ok) {
+              let rollbackSucceeded = false;
+              let rollbackErrorDetail = "";
+              try {
+                const rollbackRes = await deleteStayHotelFromDB(hotelData.id);
+                rollbackSucceeded = Boolean(rollbackRes?.ok);
+                if (!rollbackSucceeded) {
+                  rollbackErrorDetail = rollbackRes?.error || "Rollback delete failed.";
+                }
+              } catch (rollbackErr) {
+                rollbackSucceeded = false;
+                rollbackErrorDetail =
+                  rollbackErr instanceof Error ? rollbackErr.message : "Unexpected rollback error.";
+              }
+
+              if (rollbackSucceeded) {
+                showToast(
+                  `Conversion rolled back: failed to remove previous rental "${editingStayProperty.item.title}" (${editingStayProperty.item.id}). ${delRes.error || ""}`.trim(),
+                  "error"
+                );
+              } else {
+                showToast(
+                  `CRITICAL: Conversion failed and rollback also failed (${rollbackErrorDetail}). Both original rental "${editingStayProperty.item.title}" (${editingStayProperty.item.id}) and new hotel (${hotelData.id}) may exist. Syncing database state...`,
+                  "error"
+                );
+                try {
+                  bumpClientCacheVersion();
+                  const [freshRentals, freshHotels] = await Promise.all([
+                    getStayRentalsFromDB(),
+                    getStayHotelsFromDB(),
+                  ]);
+                  if (freshRentals !== null) await updateRentalsWithStorage(freshRentals);
+                  if (freshHotels !== null) await updateHotelsWithStorage(freshHotels);
+                } catch (syncErr) {
+                  console.error("Failed to resync stays after rollback failure:", syncErr);
+                }
+              }
+              return;
+            }
+            const persistedHotel = { ...hotelData, slug: upsertRes.slug || hotelData.slug };
+            const nextRentals = rentals.filter((r) => r.id !== editingStayProperty.item.id);
+            await updateRentalsWithStorage(nextRentals);
+            const nextHotels = [persistedHotel, ...hotels];
+            await updateHotelsWithStorage(nextHotels);
+          }
+          showToast("Hotel / Villa listing updated");
         } else {
-          // Converted from rental to hotel
-          const nextRentals = rentals.filter((r) => r.id !== editingStayProperty.item.id);
-          updateRentalsWithStorage(nextRentals);
-          deleteStayRentalFromDB(editingStayProperty.item.id).catch((err) => console.error(err));
-          const nextHotels = [hotelData, ...hotels];
-          updateHotelsWithStorage(nextHotels);
-          upsertStayHotelInDB(hotelData).catch((err) => console.error("Error saving converted hotel in DB:", err));
+          const res = await upsertStayHotelInDB(hotelData);
+          if (!res.ok) {
+            showToast(res.error || "Failed to create hotel listing in database.", "error");
+            return;
+          }
+          const persistedHotel = { ...hotelData, slug: res.slug || hotelData.slug };
+          const next = [persistedHotel, ...hotels];
+          await updateHotelsWithStorage(next);
+          showToast("Hotel / Villa listing added");
         }
-        showToast("Hotel / Villa listing updated");
-      } else {
-        const next = [hotelData, ...hotels];
-        updateHotelsWithStorage(next);
-        upsertStayHotelInDB(hotelData).catch((err) => console.error("Error creating hotel in DB:", err));
-        showToast("Hotel / Villa listing added");
       }
+
+      setStayModalOpen(false);
+      setEditingStayProperty(null);
+      setStayPhoto("");
+    } catch (err) {
+      console.error("Error saving stay property in DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to save stay property.", "error");
+    } finally {
+      setIsMutating(false);
     }
-
-    setStayModalOpen(false);
-    setEditingStayProperty(null);
-    setStayPhoto("");
   };
 
   // Delete Stay Property Handler
-  const handleDeleteStayProperty = (entry: UnifiedStayItem) => {
+  const handleDeleteStayProperty = async (entry: UnifiedStayItem) => {
+    if (isMutating) return;
     if (!window.confirm(`Are you sure you want to delete "${entry.item.title}"?`)) return;
-    if (entry.kind === "rental") {
-      const next = rentals.filter((r) => r.id !== entry.item.id);
-      updateRentalsWithStorage(next);
-      deleteStayRentalFromDB(entry.item.id).catch((err) => console.error("Error deleting rental from DB:", err));
-      showToast("Rental listing deleted");
-    } else {
-      const next = hotels.filter((h) => h.id !== entry.item.id);
-      updateHotelsWithStorage(next);
-      deleteStayHotelFromDB(entry.item.id).catch((err) => console.error("Error deleting hotel from DB:", err));
-      showToast("Hotel / Villa listing deleted");
-    }
-    if (viewingStayProperty && viewingStayProperty.item.id === entry.item.id) {
-      setViewingStayProperty(null);
+    setIsMutating(true);
+    try {
+      if (entry.kind === "rental") {
+        const res = await deleteStayRentalFromDB(entry.item.id);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete rental listing from database.", "error");
+          return;
+        }
+        const next = rentals.filter((r) => r.id !== entry.item.id);
+        await updateRentalsWithStorage(next);
+        showToast("Rental listing deleted");
+      } else {
+        const res = await deleteStayHotelFromDB(entry.item.id);
+        if (!res.ok) {
+          showToast(res.error || "Failed to delete hotel listing from database.", "error");
+          return;
+        }
+        const next = hotels.filter((h) => h.id !== entry.item.id);
+        await updateHotelsWithStorage(next);
+        showToast("Hotel / Villa listing deleted");
+      }
+      if (viewingStayProperty && viewingStayProperty.item.id === entry.item.id) {
+        setViewingStayProperty(null);
+      }
+    } catch (err) {
+      console.error("Error deleting stay property from DB:", err);
+      showToast(err instanceof Error ? err.message : "Failed to delete stay listing.", "error");
+    } finally {
+      setIsMutating(false);
     }
   };
 
   // Media Upload Handlers for About Page (Photos & Videos)
   const processAboutMediaFile = async (file: File) => {
     const isVideo = file.type.startsWith("video/");
-    if (isVideo) {
-      if (file.size > 4 * 1024 * 1024) {
-        const mb = (file.size / (1024 * 1024)).toFixed(1);
-        alert(
-          `Video file size (${mb} MB) exceeds Vercel's 4.5MB serverless limit.\n\nFor high-performance HD streaming, please paste a YouTube, Vimeo, or direct video URL into the "Direct Media URL" field below, or compress the video under 4MB.`
-        );
-        return;
-      }
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          const url = event.target.result as string;
-          setAboutData((prev) => ({
-            ...prev,
-            mediaUrl: url,
-            mediaType: "video",
-          }));
-          showToast("Video loaded into preview");
-        }
-      };
-      reader.readAsDataURL(file);
-    } else {
-      showToast("Optimizing photo for web...");
-      try {
-        const compressed = await compressImageFile(file);
+    await performSlotUpload(
+      "about-media",
+      file,
+      isVideo ? "about/videos" : "about/images",
+      (url) => {
         setAboutData((prev) => ({
           ...prev,
-          mediaUrl: compressed,
-          mediaType: "image",
+          mediaUrl: url,
+          mediaType: isVideo ? "video" : "image",
         }));
-        showToast("Photo optimized & loaded into preview");
-      } catch (err) {
-        console.error("Error compressing image:", err);
-        const reader = new FileReader();
-        reader.onload = (event) => {
-          if (event.target?.result) {
-            setAboutData((prev) => ({
-              ...prev,
-              mediaUrl: event.target?.result as string,
-              mediaType: "image",
-            }));
-            showToast("Photo loaded into preview");
-          }
-        };
-        reader.readAsDataURL(file);
       }
-    }
+    );
   };
 
   const handleAboutMediaUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    processAboutMediaFile(file);
+    void processAboutMediaFile(file);
     e.target.value = "";
   };
 
@@ -2905,34 +3713,12 @@ export default function AdminDashboardPage() {
     e.preventDefault();
     const file = e.dataTransfer.files?.[0];
     if (!file) return;
-    processAboutMediaFile(file);
+    void processAboutMediaFile(file);
   };
 
-  // Export Data as JSON
+  // Export Data as JSON (Reuses complete Full Backup export format)
   const handleExportData = () => {
-    const backup = {
-      projects,
-      creators,
-      rentals,
-      hotels,
-      inquiries,
-      incomeRecords,
-      incomeAuditLogs,
-      studioServices,
-      buildServices,
-      materials,
-      testimonials,
-      partnerBrands,
-      settings,
-      exportedAt: new Date().toISOString(),
-    };
-    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `design-nayan-backup-${new Date().toISOString().split("T")[0]}.json`;
-    a.click();
-    showToast("Database exported");
+    handleFullBackupDownload();
   };
 
   // -------------------------------------------------------------
@@ -3014,9 +3800,66 @@ export default function AdminDashboardPage() {
 
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-[200] bg-stone-900 text-white px-4 py-2.5 rounded-2xl shadow-lg flex items-center gap-2 text-xs font-medium animate-in fade-in slide-in-from-bottom-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+        <div
+          className={`fixed bottom-6 right-6 z-[300] px-4 py-2.5 rounded-2xl shadow-lg flex items-center gap-2 text-xs font-medium animate-in fade-in slide-in-from-bottom-2 max-w-md ${
+            toastType === "error"
+              ? "bg-rose-950 text-rose-50 border border-rose-500/40"
+              : "bg-stone-900 text-white"
+          }`}
+        >
+          {toastType === "error" ? (
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          )}
           <span>{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Media Upload Progress & Retry Banner */}
+      {(uploadingSlot || uploadError) && (
+        <div className="fixed bottom-20 right-6 z-[300] bg-stone-900 text-white px-4 py-3 rounded-2xl shadow-xl border border-stone-700/80 max-w-sm w-full space-y-2 text-xs">
+          {uploadingSlot ? (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-medium">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400 shrink-0" />
+                  <span>Uploading media to Supabase Storage...</span>
+                </span>
+                <span className="font-mono text-[11px] text-stone-300">{uploadProgress}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-stone-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 transition-all duration-200"
+                  style={{ width: `${Math.max(5, uploadProgress)}%` }}
+                />
+              </div>
+            </>
+          ) : uploadError ? (
+            <div className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <span className="text-rose-300 font-medium leading-snug">{uploadError.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadError(null)}
+                  className="text-stone-400 hover:text-white p-0.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {uploadError.retry && (
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => uploadError.retry?.()}
+                    className="px-3 py-1 rounded-full bg-white text-stone-900 font-semibold text-[11px] hover:bg-stone-200 transition-colors cursor-pointer"
+                  >
+                    Retry Upload
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -3058,15 +3901,19 @@ export default function AdminDashboardPage() {
                 id: "inquiries",
                 label: "Inquiries",
                 icon: Mail,
-                count: inquiries.filter((i) => i.status === "NEW").length,
+                count: isHydratingDB
+                  ? null
+                  : inquiries.filter((i) => i.status === "NEW").length > 0
+                  ? inquiries.filter((i) => i.status === "NEW").length
+                  : null,
                 isBadge: true,
               },
-              { id: "studio", label: "Studio Services", icon: Palette, count: studioServices.length },
-              { id: "build", label: "Build & Civil", icon: HardHat, count: buildServices.length },
-              { id: "creators", label: "Creators", icon: Users, count: creators.length },
-              { id: "stays", label: "Stay & Rentals", icon: HomeIcon, count: rentals.length + hotels.length },
-              { id: "portfolio", label: "Portfolio", icon: Building2, count: projects.length },
-              { id: "testimonials", label: "Testimonials & Brands", icon: MessageSquareQuote, count: testimonials.length + partnerBrands.length },
+              { id: "studio", label: "Studio Services", icon: Palette, count: isHydratingDB ? "…" : studioServices.length },
+              { id: "build", label: "Build & Civil", icon: HardHat, count: isHydratingDB ? "…" : buildServices.length },
+              { id: "creators", label: "Creators", icon: Users, count: isHydratingDB ? "…" : creators.length },
+              { id: "stays", label: "Stay & Rentals", icon: HomeIcon, count: isHydratingDB ? "…" : rentals.length + hotels.length },
+              { id: "portfolio", label: "Portfolio", icon: Building2, count: isHydratingDB ? "…" : projects.length },
+              { id: "testimonials", label: "Testimonials & Brands", icon: MessageSquareQuote, count: isHydratingDB ? "…" : testimonials.length + partnerBrands.length },
               { id: "about", label: "About Page", icon: Info, count: null },
               { id: "contact", label: "Contact Info", icon: PhoneCall, count: null },
               { id: "settings", label: "Settings", icon: Settings, count: null },
@@ -3125,7 +3972,29 @@ export default function AdminDashboardPage() {
       {/* MAIN CONTENT                                              */}
       {/* ========================================================= */}
       <main className="flex-1 p-6 sm:p-8 lg:p-10 overflow-y-auto max-w-6xl">
-        
+        {/* Database Sync Error Banner */}
+        {!isHydratingDB && dbSyncErrors.length > 0 && (
+          <div className="mb-6 p-4 rounded-2xl bg-rose-50 border border-rose-200/80 text-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-semibold text-rose-900">Unable to load live data for some sections</p>
+                <p className="text-rose-700 font-normal">
+                  Failed to fetch: {dbSyncErrors.join(", ")}. Showing only verified database records.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncNonce((n) => n + 1)}
+              className="px-3.5 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium flex items-center gap-1.5 self-start sm:self-auto shrink-0 transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Sync</span>
+            </button>
+          </div>
+        )}
+
         {/* ------------------------------------------------------- */}
         {/* TAB 1: OVERVIEW                                         */}
         {/* ------------------------------------------------------- */}
@@ -3135,15 +4004,22 @@ export default function AdminDashboardPage() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-stone-200/60">
               <div className="flex items-center gap-3">
                 <h1 className="text-2xl sm:text-3xl font-semibold text-stone-900 tracking-tight">Overview</h1>
-                {inquiries.filter((i) => i.status === "NEW").length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("inquiries")}
-                    className="px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200/60 text-[11px] font-semibold flex items-center gap-1.5 hover:bg-rose-100 transition-colors cursor-pointer"
-                  >
-                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
-                    <span>{inquiries.filter((i) => i.status === "NEW").length} New Inquiries</span>
-                  </button>
+                {isHydratingDB ? (
+                  <span className="px-2.5 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200/80 text-[11px] font-medium flex items-center gap-1.5">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Syncing database...</span>
+                  </span>
+                ) : (
+                  inquiries.filter((i) => i.status === "NEW").length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("inquiries")}
+                      className="px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-200/60 text-[11px] font-semibold flex items-center gap-1.5 hover:bg-rose-100 transition-colors cursor-pointer"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                      <span>{inquiries.filter((i) => i.status === "NEW").length} New Inquiries</span>
+                    </button>
+                  )
                 )}
               </div>
 
@@ -3182,9 +4058,13 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block">
                   This Month Income
                 </span>
-                <span className="text-3xl sm:text-4xl lg:text-5xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
-                  {formatINR(thisMonthOverviewTotal)}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-10 sm:h-12 w-44 rounded-xl bg-stone-200/70 animate-pulse mt-1" />
+                ) : (
+                  <span className="text-3xl sm:text-4xl lg:text-5xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
+                    {formatINR(thisMonthOverviewTotal)}
+                  </span>
+                )}
               </div>
 
               {/* Metric 2: Pending Income */}
@@ -3195,13 +4075,17 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block">
                   Pending Income
                 </span>
-                <span className={`text-3xl sm:text-4xl lg:text-5xl font-semibold tracking-tight block transition-colors ${
-                  totalPendingOverview > 0
-                    ? "text-rose-600 group-hover:text-rose-700"
-                    : "text-stone-900 group-hover:text-stone-600"
-                }`}>
-                  {formatINR(totalPendingOverview)}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-10 sm:h-12 w-44 rounded-xl bg-stone-200/70 animate-pulse mt-1" />
+                ) : (
+                  <span className={`text-3xl sm:text-4xl lg:text-5xl font-semibold tracking-tight block transition-colors ${
+                    totalPendingOverview > 0
+                      ? "text-rose-600 group-hover:text-rose-700"
+                      : "text-stone-900 group-hover:text-stone-600"
+                  }`}>
+                    {formatINR(totalPendingOverview)}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -3215,9 +4099,13 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block mb-1">
                   Portfolio
                 </span>
-                <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
-                  {projects.length}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-9 w-12 rounded-lg bg-stone-200/70 animate-pulse" />
+                ) : (
+                  <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
+                    {projects.length}
+                  </span>
+                )}
                 <span className="text-xs text-stone-500 font-normal pt-1 block">
                   Architectural works
                 </span>
@@ -3231,9 +4119,13 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block mb-1">
                   Stay
                 </span>
-                <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
-                  {rentals.length + hotels.length}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-9 w-12 rounded-lg bg-stone-200/70 animate-pulse" />
+                ) : (
+                  <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
+                    {rentals.length + hotels.length}
+                  </span>
+                )}
                 <span className="text-xs text-stone-500 font-normal pt-1 block">
                   Rentals & Hotels
                 </span>
@@ -3247,9 +4139,13 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block mb-1">
                   Studio
                 </span>
-                <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
-                  {studioServices.length}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-9 w-12 rounded-lg bg-stone-200/70 animate-pulse" />
+                ) : (
+                  <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
+                    {studioServices.length}
+                  </span>
+                )}
                 <span className="text-xs text-stone-500 font-normal pt-1 block">
                   Design & Interior
                 </span>
@@ -3263,9 +4159,13 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block mb-1">
                   Build
                 </span>
-                <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
-                  {buildServices.length}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-9 w-12 rounded-lg bg-stone-200/70 animate-pulse" />
+                ) : (
+                  <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
+                    {buildServices.length}
+                  </span>
+                )}
                 <span className="text-xs text-stone-500 font-normal pt-1 block">
                   Civil & Materials
                 </span>
@@ -3279,9 +4179,13 @@ export default function AdminDashboardPage() {
                 <span className="text-xs font-medium text-stone-400 tracking-wide uppercase block mb-1">
                   Creators
                 </span>
-                <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
-                  {creators.length}
-                </span>
+                {isHydratingDB ? (
+                  <div className="h-9 w-12 rounded-lg bg-stone-200/70 animate-pulse" />
+                ) : (
+                  <span className="text-3xl sm:text-4xl font-semibold tracking-tight text-stone-900 block group-hover:text-stone-600 transition-colors">
+                    {creators.length}
+                  </span>
+                )}
                 <span className="text-xs text-stone-500 font-normal pt-1 block">
                   Agency roster
                 </span>
@@ -3296,53 +4200,75 @@ export default function AdminDashboardPage() {
                   onClick={() => setActiveTab("inquiries")}
                   className="text-xs text-stone-600 hover:text-stone-900 font-medium flex items-center gap-1 cursor-pointer transition-colors"
                 >
-                  <span>View all ({inquiries.length})</span>
+                  <span>View all ({isHydratingDB ? "…" : inquiries.length})</span>
                   <ChevronRight className="w-3.5 h-3.5" />
                 </button>
               </div>
 
               <div className="space-y-3">
-                {inquiries.slice(0, 3).map((inq) => (
-                  <div
-                    key={inq.id}
-                    className="p-4 sm:p-5 rounded-2xl bg-white border border-stone-200/60 shadow-2xs hover:border-stone-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2.5">
-                        <span className="text-sm sm:text-base font-semibold text-stone-900">{inq.name}</span>
-                        <span
-                          className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
-                            inq.status === "NEW"
-                              ? "bg-rose-50 text-rose-700 border border-rose-200/60"
-                              : inq.status === "IN REVIEW"
-                              ? "bg-amber-50 text-amber-800 border border-amber-200/60"
-                              : "bg-emerald-50 text-emerald-800 border border-emerald-200/60"
-                          }`}
-                        >
-                          {inq.status}
-                        </span>
-                        <span className="text-xs text-stone-400 font-normal">{inq.date}</span>
+                {isHydratingDB ? (
+                  [0, 1].map((idx) => (
+                    <div
+                      key={idx}
+                      className="p-4 sm:p-5 rounded-2xl bg-white border border-stone-200/60 shadow-2xs flex items-center justify-between gap-3 animate-pulse"
+                    >
+                      <div className="space-y-2 flex-1">
+                        <div className="h-4 w-40 rounded-md bg-stone-200/80" />
+                        <div className="h-3 w-64 rounded-md bg-stone-100" />
                       </div>
-                      <div className="text-xs text-stone-500 font-normal">
-                        <span className="text-stone-700 font-medium">{inq.service}</span> &bull; <span>{inq.budget}</span> &bull; {inq.location}
-                      </div>
+                      <div className="h-7 w-24 rounded-full bg-stone-100 shrink-0" />
                     </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <a
-                        href={`https://wa.me/${inq.phone.replace(/[^0-9]/g, "")}?text=${encodeURIComponent(
-                          `Hi ${inq.name}! Thank you for contacting Design Nayan regarding ${inq.service}.`
-                        )}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="py-1.5 px-3.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium flex items-center gap-1.5 transition-colors shadow-xs"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5" />
-                        <span>WhatsApp</span>
-                      </a>
-                    </div>
+                  ))
+                ) : inquiries.length === 0 ? (
+                  <div className="p-8 rounded-2xl bg-white border border-stone-200/60 shadow-2xs text-center space-y-1">
+                    <p className="text-sm font-medium text-stone-700">No client inquiries yet</p>
+                    <p className="text-xs text-stone-400 font-normal">
+                      New inquiries submitted from your public website will appear here.
+                    </p>
                   </div>
-                ))}
+                ) : (
+                  inquiries.slice(0, 3).map((inq) => (
+                    <div
+                      key={inq.id}
+                      className="p-4 sm:p-5 rounded-2xl bg-white border border-stone-200/60 shadow-2xs hover:border-stone-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-sm sm:text-base font-semibold text-stone-900">{inq.name}</span>
+                          <span
+                            className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                              inq.status === "NEW"
+                                ? "bg-rose-50 text-rose-700 border border-rose-200/60"
+                                : inq.status === "IN REVIEW"
+                                ? "bg-amber-50 text-amber-800 border border-amber-200/60"
+                                : "bg-emerald-50 text-emerald-800 border border-emerald-200/60"
+                            }`}
+                          >
+                            {inq.status}
+                          </span>
+                          <span className="text-xs text-stone-400 font-normal">{inq.date}</span>
+                        </div>
+                        <div className="text-xs text-stone-500 font-normal">
+                          <span className="text-stone-700 font-medium">{inq.service}</span> &bull; <span>{inq.budget}</span> &bull; {inq.location}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <a
+                          href={`https://wa.me/${inq.phone.replace(/[^0-9]/g, "")}?text=${encodeURIComponent(
+                            `Hi ${inq.name}! Thank you for contacting Design Nayan regarding ${inq.service}.`
+                          )}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="py-1.5 px-3.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium flex items-center gap-1.5 transition-colors shadow-xs"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          <span>WhatsApp</span>
+                        </a>
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           </div>
@@ -3753,7 +4679,26 @@ export default function AdminDashboardPage() {
 
               {/* Transactions List Stream */}
               <div className="bg-white border border-stone-200/60 rounded-3xl overflow-hidden divide-y divide-stone-100 shadow-2xs">
-                {filteredIncome.length === 0 ? (
+                {isHydratingDB ? (
+                  <div className="p-8 space-y-3 animate-pulse">
+                    {[0, 1].map((idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-4">
+                        <div className="space-y-2 flex-1">
+                          <div className="h-4 w-44 rounded-md bg-stone-200/80" />
+                          <div className="h-3 w-56 rounded-md bg-stone-100" />
+                        </div>
+                        <div className="h-5 w-24 rounded-md bg-stone-200/80" />
+                      </div>
+                    ))}
+                  </div>
+                ) : incomeRecords.length === 0 ? (
+                  <div className="p-10 text-center space-y-1">
+                    <p className="text-stone-700 text-sm font-medium">No financial transactions recorded yet</p>
+                    <p className="text-stone-400 text-xs font-normal">
+                      Use Log Income to record your first client payment.
+                    </p>
+                  </div>
+                ) : filteredIncome.length === 0 ? (
                   <div className="p-10 text-center space-y-2">
                     <p className="text-stone-500 text-xs font-normal">No transactions match your current selection.</p>
                     <button
@@ -3863,7 +4808,12 @@ export default function AdminDashboardPage() {
               </div>
 
               <div className="bg-white border border-stone-200/60 rounded-3xl p-4 sm:p-5 shadow-2xs divide-y divide-stone-100 max-h-80 overflow-y-auto">
-                {incomeAuditLogs.length === 0 ? (
+                {isHydratingDB ? (
+                  <div className="p-4 flex items-center justify-center gap-2 text-xs text-stone-400 font-normal">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Loading audit history...</span>
+                  </div>
+                ) : incomeAuditLogs.length === 0 ? (
                   <div className="p-4 text-center text-xs text-stone-400 font-normal">No activity logged yet.</div>
                 ) : (
                   incomeAuditLogs.map((log) => (
@@ -4356,7 +5306,7 @@ export default function AdminDashboardPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDeleteMaterial(mat.category)}
+                        onClick={() => handleDeleteMaterial(mat.id || mat.category, mat.category)}
                         className="px-3 py-1.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-medium transition-colors cursor-pointer"
                       >
                         Delete
@@ -4410,7 +5360,7 @@ export default function AdminDashboardPage() {
                   <span className={`text-xs font-normal ${
                     isDark ? "text-rose-400" : "text-rose-600"
                   }`}>
-                    ({topCreatorIds.length} / 5 assigned)
+                    ({isHydratingDB ? "…" : topCreatorIds.filter((id) => creators.some((c) => c.id === id)).length} / 5 assigned)
                   </span>
                 </div>
               </div>
@@ -5086,93 +6036,113 @@ export default function AdminDashboardPage() {
             </div>
 
             <div className="space-y-4">
-              {inquiries.map((inq) => (
-                <div
-                  key={inq.id}
-                  className="p-5 rounded-3xl bg-white border border-stone-200/60 shadow-2xs space-y-3.5 hover:border-stone-300 transition-all"
-                >
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2.5">
-                        <span className="text-sm sm:text-base font-semibold text-stone-900">{inq.name}</span>
-                        <span
-                          className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
-                            inq.status === "NEW"
-                              ? "bg-rose-50 text-rose-700 border border-rose-200/60"
-                              : inq.status === "IN REVIEW"
-                              ? "bg-amber-50 text-amber-800 border border-amber-200/60"
-                              : "bg-emerald-50 text-emerald-800 border border-emerald-200/60"
-                          }`}
-                        >
-                          {inq.status}
-                        </span>
-                        <span className="text-xs text-stone-400 font-normal">{inq.date}</span>
-                      </div>
-                      <div className="text-xs text-stone-500 font-normal flex flex-wrap gap-x-4">
-                        <span>📞 {inq.phone}</span>
-                        <span>✉️ {inq.email}</span>
-                        <span>📍 {inq.location}</span>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      <select
-                        value={inq.status}
-                        onChange={(e) =>
-                          handleUpdateInquiryStatus(
-                            inq.id,
-                            e.target.value as "NEW" | "IN REVIEW" | "CONTACTED" | "CLOSED"
-                          )
-                        }
-                        className="px-3.5 py-1.5 rounded-full bg-stone-50 border border-stone-200/80 text-xs font-medium text-stone-800 focus:outline-none cursor-pointer"
-                      >
-                        <option value="NEW">Status: NEW</option>
-                        <option value="IN REVIEW">Status: IN REVIEW</option>
-                        <option value="CONTACTED">Status: CONTACTED</option>
-                        <option value="CLOSED">Status: CLOSED</option>
-                      </select>
-
-                      <button
-                        onClick={() => handleDeleteInquiry(inq.id)}
-                        className="p-1.5 rounded-full text-stone-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                        title="Delete"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
+              {isHydratingDB ? (
+                [0, 1].map((idx) => (
+                  <div
+                    key={idx}
+                    className="p-5 rounded-3xl bg-white border border-stone-200/60 shadow-2xs space-y-3 animate-pulse"
+                  >
+                    <div className="h-4 w-48 rounded-md bg-stone-200/80" />
+                    <div className="h-3 w-72 rounded-md bg-stone-100" />
+                    <div className="h-14 w-full rounded-2xl bg-stone-100/80" />
                   </div>
-
-                  <div className="p-4 rounded-2xl bg-stone-50/70 text-xs space-y-1">
-                    <div className="flex items-center justify-between text-stone-700 font-medium">
-                      <span>Service: <strong className="text-stone-900 font-semibold">{inq.service}</strong></span>
-                      <span>Budget: <strong className="text-stone-900 font-semibold">{inq.budget}</strong></span>
-                    </div>
-                    <p className="text-stone-600 pt-1 leading-relaxed font-normal">{inq.message}</p>
-                  </div>
-
-                  <div className="flex items-center gap-2 pt-1">
-                    <a
-                      href={`https://wa.me/${inq.phone.replace(/[^0-9]/g, "")}?text=${encodeURIComponent(
-                        `Hi ${inq.name}! Thank you for contacting Design Nayan regarding ${inq.service}.`
-                      )}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="py-1.5 px-4 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-xs flex items-center gap-1.5 transition-colors shadow-xs"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      <span>Chat on WhatsApp</span>
-                    </a>
-
-                    <a
-                      href={`tel:${inq.phone}`}
-                      className="py-1.5 px-4 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-800 font-medium text-xs flex items-center gap-1.5 transition-colors"
-                    >
-                      <Phone className="w-3.5 h-3.5 text-stone-500" />
-                      <span>Call Client</span>
-                    </a>
-                  </div>
+                ))
+              ) : inquiries.length === 0 ? (
+                <div className="p-12 rounded-3xl bg-white border border-stone-200/60 shadow-2xs text-center space-y-1.5">
+                  <p className="text-sm font-semibold text-stone-800">No client inquiries yet</p>
+                  <p className="text-xs text-stone-400 font-normal">
+                    New inquiries submitted from your public website will appear here automatically.
+                  </p>
                 </div>
-              ))}
+              ) : (
+                inquiries.map((inq) => (
+                  <div
+                    key={inq.id}
+                    className="p-5 rounded-3xl bg-white border border-stone-200/60 shadow-2xs space-y-3.5 hover:border-stone-300 transition-all"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-sm sm:text-base font-semibold text-stone-900">{inq.name}</span>
+                          <span
+                            className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+                              inq.status === "NEW"
+                                ? "bg-rose-50 text-rose-700 border border-rose-200/60"
+                                : inq.status === "IN REVIEW"
+                                ? "bg-amber-50 text-amber-800 border border-amber-200/60"
+                                : "bg-emerald-50 text-emerald-800 border border-emerald-200/60"
+                            }`}
+                          >
+                            {inq.status}
+                          </span>
+                          <span className="text-xs text-stone-400 font-normal">{inq.date}</span>
+                        </div>
+                        <div className="text-xs text-stone-500 font-normal flex flex-wrap gap-x-4">
+                          <span>📞 {inq.phone}</span>
+                          <span>✉️ {inq.email}</span>
+                          <span>📍 {inq.location}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={inq.status}
+                          onChange={(e) =>
+                            handleUpdateInquiryStatus(
+                              inq.id,
+                              e.target.value as "NEW" | "IN REVIEW" | "CONTACTED" | "CLOSED"
+                            )
+                          }
+                          className="px-3.5 py-1.5 rounded-full bg-stone-50 border border-stone-200/80 text-xs font-medium text-stone-800 focus:outline-none cursor-pointer"
+                        >
+                          <option value="NEW">Status: NEW</option>
+                          <option value="IN REVIEW">Status: IN REVIEW</option>
+                          <option value="CONTACTED">Status: CONTACTED</option>
+                          <option value="CLOSED">Status: CLOSED</option>
+                        </select>
+
+                        <button
+                          onClick={() => handleDeleteInquiry(inq.id)}
+                          className="p-1.5 rounded-full text-stone-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                          title="Delete"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-stone-50/70 text-xs space-y-1">
+                      <div className="flex items-center justify-between text-stone-700 font-medium">
+                        <span>Service: <strong className="text-stone-900 font-semibold">{inq.service}</strong></span>
+                        <span>Budget: <strong className="text-stone-900 font-semibold">{inq.budget}</strong></span>
+                      </div>
+                      <p className="text-stone-600 pt-1 leading-relaxed font-normal">{inq.message}</p>
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-1">
+                      <a
+                        href={`https://wa.me/${inq.phone.replace(/[^0-9]/g, "")}?text=${encodeURIComponent(
+                          `Hi ${inq.name}! Thank you for contacting Design Nayan regarding ${inq.service}.`
+                        )}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="py-1.5 px-4 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white font-medium text-xs flex items-center gap-1.5 transition-colors shadow-xs"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        <span>Chat on WhatsApp</span>
+                      </a>
+
+                      <a
+                        href={`tel:${inq.phone}`}
+                        className="py-1.5 px-4 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-800 font-medium text-xs flex items-center gap-1.5 transition-colors"
+                      >
+                        <Phone className="w-3.5 h-3.5 text-stone-500" />
+                        <span>Call Client</span>
+                      </a>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         )}
@@ -5433,7 +6403,7 @@ export default function AdminDashboardPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleDeleteBrand(b.name)}
+                            onClick={() => handleDeleteBrand(b.id || b.name, b.name)}
                             className="p-1 rounded-md border border-red-200/50 hover:bg-red-50 text-red-600 transition-colors cursor-pointer"
                             title="Delete Brand"
                           >
@@ -5469,9 +6439,35 @@ export default function AdminDashboardPage() {
               </Link>
             </div>
 
+            {!isHydratingDB && dbSyncErrors.includes("Site Settings") && (
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200/80 text-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-rose-900">Unable to load live About page content</p>
+                    <p className="text-rose-700 font-normal">
+                      Saving is disabled until live Site Settings are loaded from Supabase to prevent overwriting existing database content with defaults.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSyncNonce((n) => n + 1)}
+                  className="px-3.5 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium flex items-center gap-1.5 self-start sm:self-auto shrink-0 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Sync</span>
+                </button>
+              </div>
+            )}
+
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (isHydratingDB || dbSyncErrors.includes("Site Settings")) {
+                  showToast("Cannot save About page until live Site Settings load cleanly.", "error");
+                  return;
+                }
                 setIsSavingAbout(true);
                 try {
                   await updateAboutDataWithStorage(aboutData);
@@ -5610,7 +6606,7 @@ export default function AdminDashboardPage() {
                       Drop local {aboutData.mediaType === "video" ? "video" : "photo"} here, or click to upload
                     </p>
                     <p className="text-[10px] text-stone-400 mt-0.5">
-                      Photos are auto-optimized for web. Video files under 4MB supported directly.
+                      Images up to 10 MB (auto-optimized to WebP) and videos up to 50 MB supported via direct cloud upload.
                     </p>
                   </div>
                 )}
@@ -5637,7 +6633,7 @@ export default function AdminDashboardPage() {
                     className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50/80 border border-stone-200/80 text-stone-900 text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-stone-400"
                   />
                   <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <span className="text-[10px] text-stone-400">Quick presets:</span>
+                    <span className="text-[10px] text-stone-400">Quick preset:</span>
                     <button
                       type="button"
                       onClick={() =>
@@ -5652,34 +6648,10 @@ export default function AdminDashboardPage() {
                     >
                       Studio Photo (Default)
                     </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAboutData({
-                          ...aboutData,
-                          mediaType: "video",
-                          mediaUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-                        })
-                      }
-                      className="px-2 py-0.5 rounded-md bg-stone-100 hover:bg-stone-200 text-[10px] text-stone-600 cursor-pointer transition-colors"
-                    >
-                      YouTube Demo
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setAboutData({
-                          ...aboutData,
-                          mediaType: "video",
-                          mediaUrl:
-                            "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
-                        })
-                      }
-                      className="px-2 py-0.5 rounded-md bg-stone-100 hover:bg-stone-200 text-[10px] text-stone-600 cursor-pointer transition-colors"
-                    >
-                      Sample MP4 Video
-                    </button>
                   </div>
+                  <p className="text-[11px] text-stone-500 pt-1">
+                    Note: Uploading or changing media updates the preview above. Click &ldquo;Save About Page Changes&rdquo; below to persist the media URL in the database.
+                  </p>
                 </div>
               </div>
 
@@ -5887,13 +6859,25 @@ export default function AdminDashboardPage() {
               <div className="flex justify-end pt-2">
                 <button
                   type="submit"
-                  disabled={isSavingAbout}
+                  disabled={isSavingAbout || isMutating || Boolean(uploadingSlot) || isHydratingDB || dbSyncErrors.includes("Site Settings")}
                   className="px-6 py-2.5 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-2"
                 >
-                  {isSavingAbout ? (
+                  {isHydratingDB ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Loading Live Data...</span>
+                    </>
+                  ) : dbSyncErrors.includes("Site Settings") ? (
+                    <span>Sync Required Before Saving</span>
+                  ) : isSavingAbout || isMutating ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                       <span>Saving to Database...</span>
+                    </>
+                  ) : uploadingSlot === "about-media" ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Uploading Media ({uploadProgress}%)...</span>
                     </>
                   ) : (
                     <span>Save About Page Changes</span>
@@ -5928,7 +6912,6 @@ export default function AdminDashboardPage() {
               onSubmit={async (e) => {
                 e.preventDefault();
                 await updateContactDataWithStorage(contactData);
-                showToast("Contact details saved and synced to database!");
               }}
               className="space-y-6"
             >
@@ -6076,9 +7059,17 @@ export default function AdminDashboardPage() {
               <div className="flex justify-end pt-2">
                 <button
                   type="submit"
-                  className="px-6 py-2.5 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isSavingContact || isMutating}
+                  className="px-6 py-2.5 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-2"
                 >
-                  Save Contact Details
+                  {isSavingContact || isMutating ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Saving Contact Details...</span>
+                    </>
+                  ) : (
+                    <span>Save Contact Details</span>
+                  )}
                 </button>
               </div>
             </form>
@@ -6153,7 +7144,13 @@ export default function AdminDashboardPage() {
                   {isSettingUp2FA && !twoFactorEnabled && (
                     <button
                       type="button"
-                      onClick={() => setIsSettingUp2FA(false)}
+                      onClick={() => {
+                        setIsSettingUp2FA(false);
+                        setTwoFactorSecret("");
+                        setTwoFactorQrCode("");
+                        setTwoFactorQrDataUrl("");
+                        setTwoFactorVerifyInput("");
+                      }}
                       className={`px-3 py-2 rounded-xl text-xs font-medium cursor-pointer ${
                         isDark ? "text-stone-400 hover:text-white" : "text-stone-600 hover:text-stone-900"
                       }`}
@@ -6192,28 +7189,29 @@ export default function AdminDashboardPage() {
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6 items-start">
-                    {/* Left: Real QR Code */}
+                    {/* Left: Local Scannable QR Code + Manual Provisioning Key & URI */}
                     <div className="flex flex-col sm:flex-row items-center gap-4">
-                      {twoFactorQrCode ? (
-                        <div className="w-36 h-36 rounded-2xl bg-white p-2 border border-stone-200 shadow-sm flex items-center justify-center shrink-0">
-                          <img
-                            src={twoFactorQrCode}
-                            alt="Scan 2FA QR Code"
-                            className="w-full h-full object-contain rounded-xl"
-                          />
-                        </div>
+                      {twoFactorQrDataUrl ? (
+                        <img
+                          src={twoFactorQrDataUrl}
+                          alt="Scan with your authenticator app"
+                          width={160}
+                          height={160}
+                          className="w-40 h-40 rounded-2xl bg-white p-2 border border-stone-200 shadow-xs shrink-0"
+                        />
                       ) : (
-                        <div className="w-36 h-36 rounded-2xl bg-stone-200 animate-pulse flex items-center justify-center text-xs text-stone-500">
-                          Generating QR...
+                        <div className="w-40 h-40 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex flex-col items-center justify-center text-emerald-500 shrink-0 p-2 text-center">
+                          <QrCode className="w-7 h-7 mb-1" />
+                          <span className="text-[10px] font-semibold uppercase tracking-wider">Generating QR...</span>
                         </div>
                       )}
 
-                      <div className="space-y-2 text-center sm:text-left">
+                      <div className="space-y-2 text-center sm:text-left min-w-0">
                         <label className={`text-xs font-medium block ${isDark ? "text-stone-300" : "text-stone-700"}`}>
                           Manual Entry Secret Key:
                         </label>
                         <div className="flex items-center justify-center sm:justify-start gap-2">
-                          <code className={`px-2 py-1 rounded-lg font-mono text-xs font-semibold ${
+                          <code className={`px-2 py-1 rounded-lg font-mono text-xs font-semibold break-all ${
                             isDark ? "bg-stone-800 text-stone-200" : "bg-stone-200/70 text-stone-800"
                           }`}>
                             {twoFactorSecret || "Generating..."}
@@ -6236,6 +7234,22 @@ export default function AdminDashboardPage() {
                             </button>
                           )}
                         </div>
+                        {twoFactorQrCode && (
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(twoFactorQrCode);
+                                showToast("Provisioning URI (otpauth://) copied");
+                              }}
+                              className={`text-[11px] font-medium underline underline-offset-2 cursor-pointer ${
+                                isDark ? "text-emerald-400 hover:text-emerald-300" : "text-emerald-700 hover:text-emerald-800"
+                              }`}
+                            >
+                              Copy otpauth:// Provisioning URI
+                            </button>
+                          </div>
+                        )}
                         <p className="text-[11px] text-stone-400">
                           Works with Google Authenticator, Microsoft Authenticator, 1Password & Apple Passwords.
                         </p>
@@ -6245,7 +7259,7 @@ export default function AdminDashboardPage() {
                     {/* Right: Confirmation input */}
                     <form onSubmit={handleConfirm2FAActivation} className="space-y-3">
                       <label className={`text-xs font-medium block ${isDark ? "text-stone-300" : "text-stone-700"}`}>
-                        Step 2: Enter the 6-digit code shown in your phone app
+                        Step 2: Enter the 6-digit code shown in your authenticator app
                       </label>
                       <input
                         type="text"
@@ -6262,10 +7276,11 @@ export default function AdminDashboardPage() {
                       />
                       <button
                         type="submit"
-                        className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
+                        disabled={isMutating}
+                        className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-medium text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
                       >
                         <ShieldCheck className="w-4 h-4" />
-                        <span>Verify & Activate 2FA</span>
+                        <span>{isMutating ? "Verifying..." : "Verify & Activate 2FA"}</span>
                       </button>
                     </form>
                   </div>
@@ -6280,49 +7295,22 @@ export default function AdminDashboardPage() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     {/* Left: Pairing Info */}
                     <div className="flex items-center gap-4">
-                      {twoFactorQrCode ? (
-                        <div className="w-20 h-20 rounded-xl bg-white p-1.5 border border-stone-200 shadow-sm flex items-center justify-center shrink-0">
-                          <img
-                            src={twoFactorQrCode}
-                            alt="2FA QR Code"
-                            className="w-full h-full object-contain rounded-lg"
-                          />
-                        </div>
-                      ) : (
-                        <div className="w-20 h-20 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-500 shrink-0">
-                          <ShieldCheck className="w-8 h-8" />
-                        </div>
-                      )}
+                      <div className="w-20 h-20 rounded-xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-500 shrink-0">
+                        <ShieldCheck className="w-8 h-8" />
+                      </div>
                       <div className="space-y-1.5">
                         <label className={`text-xs font-medium block ${isDark ? "text-stone-300" : "text-stone-700"}`}>
-                          Active Secret Key
+                          Server-Side TOTP Protection
                         </label>
                         <div className="flex items-center gap-2">
                           <code className={`px-2 py-1 rounded-lg font-mono text-xs font-semibold ${
                             isDark ? "bg-stone-800 text-stone-200" : "bg-stone-200/70 text-stone-800"
                           }`}>
-                            {twoFactorSecret || "Configured"}
+                            Encrypted at rest (AES-256-GCM)
                           </code>
-                          {twoFactorSecret && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                navigator.clipboard.writeText(twoFactorSecret);
-                                setCopiedKey(true);
-                                showToast("Secret key copied");
-                                setTimeout(() => setCopiedKey(false), 2000);
-                              }}
-                              className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                                isDark ? "hover:bg-stone-800 text-stone-400 hover:text-white" : "hover:bg-stone-200 text-stone-500 hover:text-stone-900"
-                              }`}
-                              title="Copy Secret Key"
-                            >
-                              {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                            </button>
-                          )}
                         </div>
                         <p className="text-[11px] text-emerald-500 font-medium flex items-center gap-1">
-                          <Check className="w-3 h-3" /> Authenticator protection is armed
+                          <Check className="w-3 h-3" /> Authenticator protection is armed ({recoveryCodesRemaining} recovery code(s) available)
                         </p>
                       </div>
                     </div>
@@ -6331,62 +7319,145 @@ export default function AdminDashboardPage() {
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
                         <label className={`text-xs font-medium ${isDark ? "text-stone-300" : "text-stone-700"}`}>
-                          Recovery Codes
+                          Single-Use Recovery Codes
                         </label>
                         <button
                           type="button"
-                          onClick={handleRegenerateBackupCodes}
+                          onClick={() => handleRegenerateBackupCodes()}
                           className={`text-[11px] font-medium flex items-center gap-1 cursor-pointer ${
                             isDark ? "text-stone-400 hover:text-white" : "text-stone-500 hover:text-stone-900"
                           }`}
                         >
                           <RefreshCw className="w-3 h-3" />
-                          <span>Regenerate</span>
+                          <span>{isRegeneratingCodes ? "Cancel" : "Regenerate"}</span>
                         </button>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {backupCodes.map((code, idx) => (
-                          <div
-                            key={idx}
-                            className={`py-1 px-2 rounded-lg text-center font-mono text-[11px] font-medium border ${
-                              isDark ? "bg-stone-900 border-stone-800 text-stone-300" : "bg-white border-stone-200 text-stone-800"
+                      {isRegeneratingCodes && (
+                        <form onSubmit={handleRegenerateBackupCodes} className="flex items-center gap-2 pt-1">
+                          <input
+                            type="text"
+                            value={regenerateTotpCode}
+                            onChange={(e) => setRegenerateTotpCode(e.target.value)}
+                            placeholder="6-digit TOTP code"
+                            maxLength={6}
+                            required
+                            className={`flex-1 px-3 py-1.5 rounded-lg font-mono text-xs border ${
+                              isDark ? "bg-stone-800 border-stone-700 text-white" : "bg-white border-stone-300 text-stone-900"
                             }`}
+                          />
+                          <button
+                            type="submit"
+                            disabled={isMutating}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
                           >
-                            {code}
-                          </div>
-                        ))}
-                      </div>
+                            Confirm
+                          </button>
+                        </form>
+                      )}
 
-                      <div className="flex items-center gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(backupCodes.join("\n"));
-                            setCopiedCodes(true);
-                            showToast("Backup codes copied");
-                            setTimeout(() => setCopiedCodes(false), 2000);
-                          }}
-                          className={`flex-1 py-1 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
-                            isDark ? "bg-stone-800 border-stone-700 text-stone-200 hover:bg-stone-700" : "bg-stone-100 border-stone-200 text-stone-700 hover:bg-stone-200"
-                          }`}
-                        >
-                          {copiedCodes ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                          <span>{copiedCodes ? "Copied" : "Copy Codes"}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleDownloadBackupCodes}
-                          className={`flex-1 py-1 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
-                            isDark ? "bg-white text-stone-900 hover:bg-stone-200" : "bg-stone-900 text-white hover:bg-stone-800"
-                          }`}
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Download .txt</span>
-                        </button>
-                      </div>
+                      {backupCodes.length > 0 ? (
+                        <>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {backupCodes.map((code, idx) => (
+                              <div
+                                key={idx}
+                                className={`py-1 px-2 rounded-lg text-center font-mono text-[11px] font-medium border ${
+                                  isDark ? "bg-stone-900 border-stone-800 text-stone-300" : "bg-white border-stone-200 text-stone-800"
+                                }`}
+                              >
+                                {code}
+                              </div>
+                            ))}
+                          </div>
+
+                          <div className="flex items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard.writeText(backupCodes.join("\n"));
+                                setCopiedCodes(true);
+                                showToast("Backup codes copied");
+                                setTimeout(() => setCopiedCodes(false), 2000);
+                              }}
+                              className={`flex-1 py-1 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                                isDark ? "bg-stone-800 border-stone-700 text-stone-200 hover:bg-stone-700" : "bg-stone-100 border-stone-200 text-stone-700 hover:bg-stone-200"
+                              }`}
+                            >
+                              {copiedCodes ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                              <span>{copiedCodes ? "Copied" : "Copy Codes"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleDownloadBackupCodes}
+                              className={`flex-1 py-1 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                                isDark ? "bg-white text-stone-900 hover:bg-stone-200" : "bg-stone-900 text-white hover:bg-stone-800"
+                              }`}
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Download .txt</span>
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="text-[11px] text-stone-400">
+                          Recovery codes are hashed at rest on the server ({recoveryCodesRemaining} unused code(s) remaining). Click Regenerate with your authenticator code to issue a fresh set.
+                        </p>
+                      )}
                     </div>
                   </div>
+
+                  {/* Fresh Authentication Form to Disable 2FA */}
+                  {isDisabling2FA && (
+                    <form
+                      onSubmit={handleConfirmDisable2FA}
+                      className={`pt-4 border-t ${isDark ? "border-stone-800" : "border-stone-200"} space-y-3`}
+                    >
+                      <div className="text-xs font-semibold text-rose-500">
+                        Confirm Disabling 2FA (Requires Master Password + Current 2FA / Recovery Code)
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <input
+                          type="password"
+                          value={disable2FAPassword}
+                          onChange={(e) => setDisable2FAPassword(e.target.value)}
+                          placeholder="Current master password"
+                          required
+                          className={`px-3.5 py-2 rounded-xl text-xs border ${
+                            isDark ? "bg-stone-800 border-stone-700 text-white" : "bg-white border-stone-300 text-stone-900"
+                          }`}
+                        />
+                        <input
+                          type="text"
+                          value={disable2FACode}
+                          onChange={(e) => setDisable2FACode(e.target.value)}
+                          placeholder="6-digit TOTP or recovery code"
+                          required
+                          className={`px-3.5 py-2 rounded-xl text-xs font-mono border ${
+                            isDark ? "bg-stone-800 border-stone-700 text-white" : "bg-white border-stone-300 text-stone-900"
+                          }`}
+                        />
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={isMutating}
+                          className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          {isMutating ? "Verifying..." : "Confirm Disable 2FA"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsDisabling2FA(false)}
+                          className={`px-3 py-2 rounded-xl text-xs font-medium cursor-pointer ${
+                            isDark ? "text-stone-400 hover:text-white" : "text-stone-600 hover:text-stone-900"
+                          }`}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
               )}
             </div>
@@ -6930,10 +8001,11 @@ export default function AdminDashboardPage() {
                     defaultValue={editingIncome?.paymentMethod || "Bank Transfer"}
                     className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50/80 border border-stone-200/80 text-stone-900 text-xs focus:bg-white focus:outline-none font-medium cursor-pointer"
                   >
-                    <option value="Bank Transfer">Bank Transfer (NEFT / RTGS)</option>
-                    <option value="UPI / QR">UPI (GPay, PhonePe, Paytm)</option>
-                    <option value="Cheque">Cheque</option>
-                    <option value="Cash">Cash</option>
+                    {getPaymentMethodOptionsForRecord(editingIncome?.paymentMethod).map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -6976,9 +8048,11 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingIncome ? "Save Changes" : "Save Transaction"}
+                  {isMutating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isMutating ? "Saving..." : editingIncome ? "Save Changes" : "Save Transaction"}</span>
                 </button>
               </div>
             </form>
@@ -7031,6 +8105,19 @@ export default function AdminDashboardPage() {
                       defaultValue={editingProject?.title || ""}
                       placeholder="e.g. Modern Villa, Brand Identity System"
                       className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50/80 border border-stone-200/80 text-stone-900 text-xs focus:bg-white focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-stone-700 mb-1">
+                      URL Slug <span className="text-[10px] font-normal text-stone-400">(Optional — leave unchanged on edit to preserve live link)</span>
+                    </label>
+                    <input
+                      type="text"
+                      name="slug"
+                      defaultValue={editingProject?.slug || ""}
+                      placeholder="Auto-generated from title (e.g. modern-villa-guwahati)"
+                      className="w-full px-3.5 py-2.5 rounded-2xl bg-stone-50/80 border border-stone-200/80 text-stone-900 text-xs font-mono focus:bg-white focus:outline-none"
                     />
                   </div>
 
@@ -7290,9 +8377,19 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating || Boolean(uploadingSlot)}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingProject ? "Save Changes" : "Publish Project"}
+                  {(isMutating || Boolean(uploadingSlot)) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {uploadingSlot
+                      ? `Uploading (${uploadProgress}%)...`
+                      : isMutating
+                      ? "Saving..."
+                      : editingProject
+                      ? "Save Changes"
+                      : "Publish Project"}
+                  </span>
                 </button>
               </div>
             </form>
@@ -7724,9 +8821,11 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingStudioService ? "Save Service" : "Add Service"}
+                  {isMutating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isMutating ? "Saving..." : editingStudioService ? "Save Service" : "Add Service"}</span>
                 </button>
               </div>
             </form>
@@ -7957,9 +9056,11 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingBuildService ? "Save Package" : "Add Package"}
+                  {isMutating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isMutating ? "Saving..." : editingBuildService ? "Save Package" : "Add Package"}</span>
                 </button>
               </div>
             </form>
@@ -8069,9 +9170,11 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingMaterial ? "Save Material" : "Add Material"}
+                  {isMutating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isMutating ? "Saving..." : editingMaterial ? "Save Material" : "Add Material"}</span>
                 </button>
               </div>
             </form>
@@ -9113,55 +10216,100 @@ export default function AdminDashboardPage() {
                   </div>
                 </div>
 
-                {/* 7. Commercial Packages (Optional) */}
+                {/* 7. Commercial Packages (Optional — Supports All Existing & New Packages) */}
                 <div className="space-y-3 pt-4 border-t border-stone-100">
                   <div className="flex items-center justify-between">
                     <label className="block text-xs font-medium text-stone-700">
-                      Rate Packages
+                      Rate Packages ({creatorDraftPackages.length})
                     </label>
-                    <span className="text-[10px] text-stone-400">Optional · Client Packages</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCreatorDraftPackages((prev) => [
+                          ...prev,
+                          { title: "", deliverables: "", priceEstimate: "", turnaround: "" },
+                        ])
+                      }
+                      className="px-2.5 py-1 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Package</span>
+                    </button>
                   </div>
 
-                  <div className="p-3.5 rounded-2xl bg-stone-50/70 border border-stone-200/70 space-y-2">
-                    <div className="text-[11px] font-semibold text-stone-600">Package 1</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        name="pkg1Title"
-                        defaultValue={editingCreator?.packages?.[0]?.title || ""}
-                        placeholder="Title: e.g. Dedicated 4K Reel"
-                        className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        name="pkg1Deliverables"
-                        defaultValue={editingCreator?.packages?.[0]?.deliverables || ""}
-                        placeholder="Deliverables: e.g. 1x 4K Reel + 2x Stories"
-                        className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        name="pkg1Price"
-                        defaultValue={editingCreator?.packages?.[0]?.priceEstimate || ""}
-                        placeholder="Price: e.g. ₹25,000"
-                        className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
-                      />
-                      <input
-                        type="text"
-                        name="pkg1Turnaround"
-                        defaultValue={editingCreator?.packages?.[0]?.turnaround || ""}
-                        placeholder="Turnaround: e.g. 3 Days"
-                        className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
-                      />
-                    </div>
-                  </div>
+                  {creatorDraftPackages.length === 0 ? (
+                    <p className="text-[11px] text-stone-400 italic">No packages configured. Click &ldquo;Add Package&rdquo; to add one.</p>
+                  ) : (
+                    creatorDraftPackages.map((pkg, idx) => (
+                      <div key={idx} className="p-3.5 rounded-2xl bg-stone-50/70 border border-stone-200/70 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <div className="text-[11px] font-semibold text-stone-600">Package {idx + 1}</div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCreatorDraftPackages((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-[11px] text-stone-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={pkg.title}
+                            onChange={(e) =>
+                              setCreatorDraftPackages((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, title: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Title: e.g. Dedicated 4K Reel"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={pkg.deliverables}
+                            onChange={(e) =>
+                              setCreatorDraftPackages((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, deliverables: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Deliverables: e.g. 1x 4K Reel + 2x Stories"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={pkg.priceEstimate}
+                            onChange={(e) =>
+                              setCreatorDraftPackages((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, priceEstimate: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Price: e.g. ₹25,000"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={pkg.turnaround}
+                            onChange={(e) =>
+                              setCreatorDraftPackages((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, turnaround: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Turnaround: e.g. 3 Days"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
 
-                {/* 8. Demographics & Featured Case Study (Optional) */}
+                {/* 8. Demographics, Top Locations & Case Studies (Optional) */}
                 <div className="space-y-3 pt-4 border-t border-stone-100">
                   <div className="flex items-center justify-between">
                     <label className="block text-xs font-medium text-stone-700">
-                      Audience & Case Study
+                      Audience Demographics
                     </label>
                     <span className="text-[10px] text-stone-400">Optional · Data Insights</span>
                   </div>
@@ -9183,28 +10331,146 @@ export default function AdminDashboardPage() {
                     />
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2">
-                    <input
-                      type="text"
-                      name="csBrand"
-                      defaultValue={editingCreator?.caseStudies?.[0]?.brand || ""}
-                      placeholder="Brand: e.g. Balenciaga"
-                      className="px-3 py-2 rounded-xl bg-stone-50/80 border border-stone-200/80 text-xs text-stone-900 focus:bg-white focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      name="csCampaign"
-                      defaultValue={editingCreator?.caseStudies?.[0]?.campaign || ""}
-                      placeholder="Campaign Title"
-                      className="px-3 py-2 rounded-xl bg-stone-50/80 border border-stone-200/80 text-xs text-stone-900 focus:bg-white focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      name="csMetric"
-                      defaultValue={editingCreator?.caseStudies?.[0]?.metric || ""}
-                      placeholder="Metric: e.g. 2.8M Views • 6.4x ROAS"
-                      className="px-3 py-2 rounded-xl bg-stone-50/80 border border-stone-200/80 text-xs text-stone-900 focus:bg-white focus:outline-none"
-                    />
+                  {/* Top Audience Locations */}
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-stone-600">
+                        Top Audience Locations ({creatorDraftTopLocations.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCreatorDraftTopLocations((prev) => [...prev, { name: "", percentage: 0 }])
+                        }
+                        className="px-2.5 py-1 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Add Location</span>
+                      </button>
+                    </div>
+                    {creatorDraftTopLocations.map((loc, idx) => (
+                      <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                        <input
+                          type="text"
+                          value={loc.name}
+                          onChange={(e) =>
+                            setCreatorDraftTopLocations((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item))
+                            )
+                          }
+                          placeholder="Location: e.g. India"
+                          className="col-span-7 px-3 py-2 rounded-xl bg-stone-50/80 border border-stone-200/80 text-xs text-stone-900 focus:bg-white focus:outline-none"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={loc.percentage}
+                          onChange={(e) =>
+                            setCreatorDraftTopLocations((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, percentage: Number(e.target.value) || 0 } : item
+                              )
+                            )
+                          }
+                          placeholder="%"
+                          className="col-span-3 px-3 py-2 rounded-xl bg-stone-50/80 border border-stone-200/80 text-xs text-stone-900 focus:bg-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCreatorDraftTopLocations((prev) => prev.filter((_, i) => i !== idx))
+                          }
+                          className="col-span-2 text-[11px] text-stone-400 hover:text-rose-600 cursor-pointer text-right"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Case Studies */}
+                  <div className="space-y-2 pt-2 border-t border-stone-100">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-stone-600">
+                        Featured Case Studies ({creatorDraftCaseStudies.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCreatorDraftCaseStudies((prev) => [
+                            ...prev,
+                            { brand: "", campaign: "", metric: "", thumbnail: "" },
+                          ])
+                        }
+                        className="px-2.5 py-1 rounded-full bg-stone-100 hover:bg-stone-200 text-stone-700 text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Add Case Study</span>
+                      </button>
+                    </div>
+                    {creatorDraftCaseStudies.map((cs, idx) => (
+                      <div key={idx} className="p-3 rounded-2xl bg-stone-50/70 border border-stone-200/70 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-stone-600">Case Study {idx + 1}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCreatorDraftCaseStudies((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-[11px] text-stone-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={cs.brand}
+                            onChange={(e) =>
+                              setCreatorDraftCaseStudies((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, brand: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Brand: e.g. Balenciaga"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={cs.campaign}
+                            onChange={(e) =>
+                              setCreatorDraftCaseStudies((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, campaign: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Campaign Title"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                          <input
+                            type="text"
+                            value={cs.metric}
+                            onChange={(e) =>
+                              setCreatorDraftCaseStudies((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, metric: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Metric: e.g. 2.8M Views • 6.4x ROAS"
+                            className="px-3 py-2 rounded-xl bg-white border border-stone-200 text-xs text-stone-900 focus:outline-none"
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          value={cs.thumbnail}
+                          onChange={(e) =>
+                            setCreatorDraftCaseStudies((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, thumbnail: e.target.value } : item))
+                            )
+                          }
+                          placeholder="Thumbnail URL or path (leave blank to default to creator avatar)"
+                          className="w-full px-3 py-1.5 rounded-xl bg-white border border-stone-200 text-[11px] text-stone-700 focus:outline-none"
+                        />
+                      </div>
+                    ))}
                   </div>
                 </div>
 
@@ -9226,9 +10492,19 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating || Boolean(uploadingSlot)}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingCreator ? "Update Creator" : "Add Creator to Roster"}
+                  {(isMutating || Boolean(uploadingSlot)) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {uploadingSlot
+                      ? `Uploading (${uploadProgress}%)...`
+                      : isMutating
+                      ? "Saving..."
+                      : editingCreator
+                      ? "Update Creator"
+                      : "Add Creator to Roster"}
+                  </span>
                 </button>
               </div>
             </form>
@@ -9881,9 +11157,19 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 text-white font-medium text-xs transition-all shadow-xs cursor-pointer"
+                  disabled={isMutating || Boolean(uploadingSlot)}
+                  className="px-5 py-2 rounded-full bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white font-medium text-xs transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  {editingStayProperty ? "Update Property" : "Save Property"}
+                  {(isMutating || Boolean(uploadingSlot)) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {uploadingSlot
+                      ? `Uploading (${uploadProgress}%)...`
+                      : isMutating
+                      ? "Saving..."
+                      : editingStayProperty
+                      ? "Update Property"
+                      : "Save Property"}
+                  </span>
                 </button>
               </div>
             </form>
@@ -10152,10 +11438,11 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
+                  disabled={isMutating}
+                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-semibold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>{editingTestimonial ? "Save Changes" : "Add Testimonial"}</span>
+                  {isMutating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  <span>{isMutating ? "Saving..." : editingTestimonial ? "Save Changes" : "Add Testimonial"}</span>
                 </button>
               </div>
             </form>
@@ -10264,10 +11551,11 @@ export default function AdminDashboardPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
+                  disabled={isMutating}
+                  className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-semibold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>{editingBrand ? "Save Brand" : "Add Brand"}</span>
+                  {isMutating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  <span>{isMutating ? "Saving..." : editingBrand ? "Save Brand" : "Add Brand"}</span>
                 </button>
               </div>
             </form>

@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useMemo, useEffect, useRef } from "react";
+import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { 
   HardHat, 
   Truck, 
@@ -19,12 +20,22 @@ import {
   ChevronRight, 
   ChevronDown,
   Layers,
-  Compass
+  Compass,
+  AlertCircle,
+  RefreshCw
 } from "lucide-react";
 import dynamic from "next/dynamic";
-import { buildServicesData, materialCategoriesData, buildWorkflowSteps } from "../data/build.data";
+import { buildWorkflowSteps } from "../data/build.data";
 import { BuildServiceDetail, MaterialCategory } from "../types/build.types";
-import { getBuildServicesFromDB, getMaterialsFromDB } from "@/lib/db-service";
+import { getBuildServicesFromDB, getMaterialsFromDB, clearClientMemoryCache } from "@/lib/db-service";
+import { formatWhatsAppUrl, subscribeToContactWhatsapp } from "@/lib/whatsapp";
+import { siteConfig } from "@/config/site";
+import {
+  CATALOG_CACHE_VERSION_KEY,
+  readClientCacheVersionToken,
+  type CatalogLoadStatus,
+  type ServerHydratedList,
+} from "@/lib/catalog-state";
 
 const BuildHeroCanvas = dynamic(
   () => import("./BuildHeroCanvas").then((mod) => mod.BuildHeroCanvas),
@@ -34,57 +45,128 @@ const BuildHeroCanvas = dynamic(
   }
 );
 
-export function BuildView() {
+interface BuildViewProps {
+  initialServices?: ServerHydratedList<BuildServiceDetail>;
+  initialMaterials?: ServerHydratedList<MaterialCategory>;
+}
+
+export function BuildView({ initialServices, initialMaterials }: BuildViewProps = {}) {
+  const searchParams = useSearchParams();
+  const targetServiceId = searchParams.get("service")?.trim() || "";
+
   const [searchQuery, setSearchQuery] = useState("");
-  const [services, setServices] = useState<BuildServiceDetail[]>(buildServicesData);
-  const [materials, setMaterials] = useState<MaterialCategory[]>(materialCategoriesData);
+  const [services, setServices] = useState<BuildServiceDetail[]>(() =>
+    initialServices?.status === "ready" ? initialServices.items : []
+  );
+  const [materials, setMaterials] = useState<MaterialCategory[]>(() =>
+    initialMaterials?.status === "ready" ? initialMaterials.items : []
+  );
+  const [servicesStatus, setServicesStatus] = useState<CatalogLoadStatus>(() =>
+    initialServices ? initialServices.status : "loading"
+  );
+  const [materialsStatus, setMaterialsStatus] = useState<CatalogLoadStatus>(() =>
+    initialMaterials ? initialMaterials.status : "loading"
+  );
+  const [isServicesLoaded, setIsServicesLoaded] = useState<boolean>(() => Boolean(initialServices));
+  const [whatsappRaw, setWhatsappRaw] = useState<string>(siteConfig.contact.whatsapp);
+  const servicesStatusRef = useRef<CatalogLoadStatus>(servicesStatus);
+  const materialsStatusRef = useRef<CatalogLoadStatus>(materialsStatus);
+  const requestIdRef = useRef(0);
+  const lastCacheTokenRef = useRef<string | null>(readClientCacheVersionToken());
 
   useEffect(() => {
-    const loadSaved = () => {
-      const saved = localStorage.getItem("dn_build_services");
-      if (saved) {
-        try {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed)) {
-            setServices(parsed);
-          }
-        } catch {}
-      }
+    servicesStatusRef.current = servicesStatus;
+    if (servicesStatus !== "loading") setIsServicesLoaded(true);
+  }, [servicesStatus]);
 
-      const savedMaterials = localStorage.getItem("dn_build_materials");
-      if (savedMaterials) {
-        try {
-          const parsedMaterials = JSON.parse(savedMaterials);
-          if (Array.isArray(parsedMaterials)) {
-            setMaterials(parsedMaterials);
-          }
-        } catch {}
-      }
+  useEffect(() => {
+    materialsStatusRef.current = materialsStatus;
+  }, [materialsStatus]);
+
+  useEffect(() => {
+    if (!initialServices) return;
+    if (initialServices.status === "ready") {
+      setServices(initialServices.items);
+      setServicesStatus("ready");
+      setIsServicesLoaded(true);
+    } else if (servicesStatusRef.current !== "ready") {
+      setServicesStatus("error");
+      setIsServicesLoaded(true);
+    }
+  }, [initialServices]);
+
+  useEffect(() => {
+    if (!initialMaterials) return;
+    if (initialMaterials.status === "ready") {
+      setMaterials(initialMaterials.items);
+      setMaterialsStatus("ready");
+    } else if (materialsStatusRef.current !== "ready") {
+      setMaterialsStatus("error");
+    }
+  }, [initialMaterials]);
+
+  useEffect(() => {
+    return subscribeToContactWhatsapp(setWhatsappRaw);
+  }, []);
+
+  const fetchLatest = useCallback((options?: { background?: boolean; forceRefresh?: boolean }) => {
+    const reqId = ++requestIdRef.current;
+    if (options?.forceRefresh) {
+      clearClientMemoryCache();
+    }
+    if (!options?.background) {
+      setServicesStatus("loading");
+      setMaterialsStatus("loading");
+    }
+    Promise.all([getBuildServicesFromDB(), getMaterialsFromDB()])
+      .then(([dbServices, dbMaterials]) => {
+        if (reqId !== requestIdRef.current) return;
+        if (dbServices !== null) {
+          setServices(dbServices);
+          setServicesStatus("ready");
+        } else if (!options?.background || servicesStatusRef.current !== "ready") {
+          setServicesStatus("error");
+        }
+        if (dbMaterials !== null) {
+          setMaterials(dbMaterials);
+          setMaterialsStatus("ready");
+        } else if (!options?.background || materialsStatusRef.current !== "ready") {
+          setMaterialsStatus("error");
+        }
+        setIsServicesLoaded(true);
+      })
+      .catch(() => {
+        if (reqId !== requestIdRef.current) return;
+        if (!options?.background || servicesStatusRef.current !== "ready") {
+          setServicesStatus("error");
+        }
+        if (!options?.background || materialsStatusRef.current !== "ready") {
+          setMaterialsStatus("error");
+        }
+        setIsServicesLoaded(true);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!initialServices || !initialMaterials) {
+      fetchLatest({ background: false });
+    } else {
+      setIsServicesLoaded(true);
+    }
+
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== CATALOG_CACHE_VERSION_KEY || !e.newValue) return;
+      if (e.newValue === lastCacheTokenRef.current) return;
+      lastCacheTokenRef.current = e.newValue;
+      fetchLatest({ background: true, forceRefresh: true });
     };
 
-    loadSaved();
-
-    getBuildServicesFromDB().then((dbServices) => {
-      if (dbServices) {
-        setServices(dbServices);
-        try {
-          localStorage.setItem("dn_build_services", JSON.stringify(dbServices));
-        } catch {}
-      }
-    });
-
-    getMaterialsFromDB().then((dbMaterials) => {
-      if (dbMaterials) {
-        setMaterials(dbMaterials);
-        try {
-          localStorage.setItem("dn_build_materials", JSON.stringify(dbMaterials));
-        } catch {}
-      }
-    });
-
-    window.addEventListener("storage", loadSaved);
-    return () => window.removeEventListener("storage", loadSaved);
-  }, []);
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      requestIdRef.current += 1;
+      window.removeEventListener("storage", handleStorage);
+    };
+  }, [initialServices, initialMaterials, fetchLatest]);
 
   // Ensure horizontal track always starts at the first card on load or when services update
   useEffect(() => {
@@ -92,6 +174,33 @@ export function BuildView() {
       scrollRef.current.scrollLeft = 0;
     }
   }, [services]);
+
+  // Handle deep-link navigation to a specific Build service (?service=<id>)
+  useEffect(() => {
+    if (!isServicesLoaded || !targetServiceId) return;
+
+    const matchedService = services.find((s) => s.id === targetServiceId);
+    if (!matchedService) return;
+
+    const timer = window.setTimeout(() => {
+      const cardEl = document.getElementById(matchedService.id);
+      if (!cardEl) return;
+
+      const rect = cardEl.getBoundingClientRect();
+      const targetTop = Math.max(0, window.scrollY + rect.top - 104);
+      window.scrollTo({ top: targetTop, behavior: "smooth" });
+
+      const trackEl = scrollRef.current;
+      if (trackEl) {
+        const cardRect = cardEl.getBoundingClientRect();
+        const trackRect = trackEl.getBoundingClientRect();
+        const nextLeft = trackEl.scrollLeft + (cardRect.left - trackRect.left) - 16;
+        trackEl.scrollTo({ left: Math.max(0, nextLeft), behavior: "smooth" });
+      }
+    }, 60);
+
+    return () => window.clearTimeout(timer);
+  }, [isServicesLoaded, targetServiceId, services]);
 
   // ==========================================
   // 1. ROTATING TYPING ANIMATION FOR BUILD HERO
@@ -309,7 +418,36 @@ export function BuildView() {
           </div>
         )}
 
-        {filteredServices.length === 0 && searchQuery ? (
+        {(servicesStatus === "error" || materialsStatus === "error") && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-4 sm:p-5 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-center sm:text-left">
+              <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />
+              <p className="text-xs sm:text-sm font-semibold text-neutral-900">
+                Unable to load some live build services or wholesale materials right now.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => fetchLatest({ background: false, forceRefresh: true })}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold uppercase tracking-wider cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
+        {servicesStatus === "loading" ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {[0, 1, 2].map((idx) => (
+              <div key={idx} className="rounded-2xl border border-neutral-200 bg-neutral-50 p-6 space-y-3 animate-pulse">
+                <div className="h-4 w-24 bg-neutral-200/80 rounded" />
+                <div className="h-5 w-2/3 bg-neutral-200/80 rounded" />
+                <div className="h-3 w-full bg-neutral-200/60 rounded" />
+              </div>
+            ))}
+          </div>
+        ) : filteredServices.length === 0 && (searchQuery || (servicesStatus === "ready" && services.length === 0)) ? (
           <div className="text-center py-16 sm:py-20 bg-neutral-50 rounded-2xl sm:rounded-3xl border border-neutral-200 space-y-4">
             <SlidersHorizontal className="w-9 h-9 sm:w-10 sm:h-10 text-neutral-400 mx-auto" />
             <h3 className="text-base sm:text-lg font-bold text-neutral-900">No matching build services found</h3>
@@ -416,9 +554,10 @@ export function BuildView() {
                   {/* Card Footer: Quick Actions */}
                   <div className="p-2.5 sm:p-3 lg:p-3.5 bg-neutral-50/80 border-t border-neutral-100 grid grid-cols-2 gap-1.5 sm:gap-2">
                     <a
-                      href={`https://wa.me/918472934031?text=${encodeURIComponent(
+                      href={formatWhatsAppUrl(
+                        whatsappRaw,
                         `Hi Design Nayan Build! I want to inquire about *${service.title}*.`
-                      )}`}
+                      )}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="py-1.5 sm:py-2 px-1.5 sm:px-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[9.5px] sm:text-[10px] lg:text-[11px] uppercase tracking-wider transition-all flex items-center justify-center gap-1 shadow-xs active:scale-95 text-center"
@@ -568,7 +707,10 @@ export function BuildView() {
 
           <div className="relative z-10 flex flex-col sm:flex-row items-center gap-2.5 sm:gap-3 w-full lg:w-auto">
             <a
-              href="https://wa.me/918472934031?text=Hi%20Design%20Nayan%20Build!%20I%20would%20like%20to%20book%20a%20free%20site%20inspection%20and%20civil%20estimate."
+              href={formatWhatsAppUrl(
+                whatsappRaw,
+                "Hi Design Nayan Build! I would like to book a free site inspection and civil estimate."
+              )}
               target="_blank"
               rel="noopener noreferrer"
               className="w-full sm:w-auto px-5 py-3 sm:px-6 sm:py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] sm:text-xs uppercase tracking-wider transition-all shadow-lg active:scale-95 flex items-center justify-center gap-2 whitespace-nowrap"

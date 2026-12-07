@@ -15,9 +15,10 @@ import {
   Mail,
   Phone,
   FileText,
+  AlertCircle,
 } from "lucide-react";
 import { Creator, CampaignInquiry } from "../creators.types";
-import { addInquiry } from "@/app/admin/inquiries-shared";
+import { serverSubmitPublicInquiry } from "@/lib/admin-actions";
 
 interface CampaignBookingModalProps {
   isOpen: boolean;
@@ -35,6 +36,8 @@ export function CampaignBookingModal({
   onClearAll,
 }: CampaignBookingModalProps) {
   const [submitted, setSubmitted] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [formData, setFormData] = useState<CampaignInquiry>({
     selectedCreatorIds: selectedCreators.map((c) => c.id),
     clientName: "",
@@ -51,25 +54,37 @@ export function CampaignBookingModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
+    setLoading(true);
+    setErrorMsg(null);
+
     try {
-      addInquiry({
-        name: `${formData.clientName} (${formData.companyName || "Brand Client"})`,
-        phone: formData.phone || "Not provided",
-        email: formData.email,
+      const res = await serverSubmitPublicInquiry({
+        name: `${formData.clientName.trim()} (${formData.companyName.trim() || "Brand Client"})`,
+        phone: formData.phone.trim() || "Not provided",
+        email: formData.email.trim(),
         service: `Creator Campaign • ${formData.objective}`,
         budget: formData.budgetBracket,
-        message: `Timeline: ${formData.timeline} | Creators (${selectedCreators.length}): ${selectedCreators.map((c) => c.name).join(", ")} | Notes: ${formData.notes || "None"}`,
+        message: `Timeline: ${formData.timeline} | Creators (${selectedCreators.length}): ${selectedCreators.map((c) => c.name).join(", ")} | Notes: ${(formData.notes || "").trim() || "None"}`,
         location: "Campaign Client",
-        status: "NEW",
-        date: "Just now",
       });
-    } catch {}
 
-    setSubmitted(true);
+      if (!res.ok) {
+        setErrorMsg(res.error || "Unable to submit your campaign brief right now. Please try again.");
+        return;
+      }
+
+      setSubmitted(true);
+    } catch {
+      setErrorMsg("Unable to submit your campaign brief right now. Please try again.");
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleResetAndClose = () => {
     setSubmitted(false);
+    setErrorMsg(null);
     onClearAll();
     onClose();
   };
@@ -148,7 +163,13 @@ export function CampaignBookingModal({
           ) : (
             /* Booking Form State */
             <form onSubmit={handleSubmit} className="space-y-6">
-              
+              {errorMsg && (
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{errorMsg}</span>
+                </div>
+              )}
+
               {/* Selected Creators Summary */}
               <div>
                 <div className="flex items-center justify-between mb-3">
@@ -353,10 +374,17 @@ export function CampaignBookingModal({
 
                 <button
                   type="submit"
-                  className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-bold text-xs tracking-wider uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-950/20 active:scale-95 transition-all"
+                  disabled={loading}
+                  className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-bold text-xs tracking-wider uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-950/20 active:scale-95 transition-all disabled:opacity-50"
                 >
-                  <Send className="w-4 h-4" />
-                  <span>Submit Campaign Brief</span>
+                  {loading ? (
+                    <span>Submitting Brief...</span>
+                  ) : (
+                    <>
+                      <Send className="w-4 h-4" />
+                      <span>Submit Campaign Brief</span>
+                    </>
+                  )}
                 </button>
               </div>
 

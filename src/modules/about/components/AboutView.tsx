@@ -44,54 +44,77 @@ const getEmbedUrl = (url?: string): string | null => {
   return null;
 };
 
-export function AboutView() {
-  const [data, setData] = useState<AboutPageData>(initialAboutData);
+function mergeAboutData(incoming: unknown): AboutPageData {
+  if (!incoming || typeof incoming !== "object") return initialAboutData;
+  const raw = incoming as Partial<AboutPageData>;
+  return {
+    ...initialAboutData,
+    ...raw,
+    stats: Array.isArray(raw.stats) && raw.stats.length > 0 ? raw.stats : initialAboutData.stats,
+    philosophyHighlights:
+      Array.isArray(raw.philosophyHighlights) && raw.philosophyHighlights.length > 0
+        ? raw.philosophyHighlights
+        : initialAboutData.philosophyHighlights,
+    processSteps:
+      Array.isArray(raw.processSteps) && raw.processSteps.length > 0
+        ? raw.processSteps
+        : initialAboutData.processSteps,
+  };
+}
+
+export interface AboutViewProps {
+  initialData?: AboutPageData | null;
+  initialFetchFailed?: boolean;
+}
+
+export function AboutView({ initialData, initialFetchFailed = false }: AboutViewProps = {}) {
+  const [data, setData] = useState<AboutPageData>(() => mergeAboutData(initialData));
   const [mediaError, setMediaError] = useState(false);
 
   useEffect(() => {
-    const mergeData = (incoming: any): AboutPageData => {
-      if (!incoming || typeof incoming !== "object") return initialAboutData;
-      return {
-        ...initialAboutData,
-        ...incoming,
-        stats: Array.isArray(incoming.stats) && incoming.stats.length > 0 ? incoming.stats : initialAboutData.stats,
-        philosophyHighlights:
-          Array.isArray(incoming.philosophyHighlights) && incoming.philosophyHighlights.length > 0
-            ? incoming.philosophyHighlights
-            : initialAboutData.philosophyHighlights,
-        processSteps:
-          Array.isArray(incoming.processSteps) && incoming.processSteps.length > 0
-            ? incoming.processSteps
-            : initialAboutData.processSteps,
-      };
-    };
+    setMediaError(false);
+  }, [data.mediaUrl]);
 
-    const loadData = () => {
+  useEffect(() => {
+    let isMounted = true;
+
+    const loadFromStorageEvent = () => {
       try {
         const saved = localStorage.getItem("dn_about_data");
         if (saved) {
           const parsed = JSON.parse(saved);
           if (parsed && typeof parsed === "object") {
-            setData(mergeData(parsed));
+            setData(mergeAboutData(parsed));
           }
         }
       } catch {}
     };
 
-    loadData();
+    // If server-side hydration already provided live DB data, mirror it to localStorage
+    // without overwriting SSR state with potentially stale browser cache.
+    if (initialData) {
+      try {
+        localStorage.setItem("dn_about_data", JSON.stringify(initialData));
+      } catch {}
+    } else if (initialFetchFailed || initialData === undefined) {
+      // Only fetch client-side on mount when SSR did not deliver live About data
+      getSiteSettingsFromDB().then((settings) => {
+        if (!isMounted || settings === null) return;
+        if (settings.about) {
+          setData(mergeAboutData(settings.about));
+          try {
+            localStorage.setItem("dn_about_data", JSON.stringify(settings.about));
+          } catch {}
+        }
+      });
+    }
 
-    getSiteSettingsFromDB().then((settings) => {
-      if (settings?.about) {
-        setData(mergeData(settings.about));
-        try {
-          localStorage.setItem("dn_about_data", JSON.stringify(settings.about));
-        } catch {}
-      }
-    });
-
-    window.addEventListener("storage", loadData);
-    return () => window.removeEventListener("storage", loadData);
-  }, []);
+    window.addEventListener("storage", loadFromStorageEvent);
+    return () => {
+      isMounted = false;
+      window.removeEventListener("storage", loadFromStorageEvent);
+    };
+  }, [initialData, initialFetchFailed]);
 
   // Determine media presentation
   const rawUrl = data.mediaUrl?.trim();
@@ -208,9 +231,9 @@ export function AboutView() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-6">
-          {data.processSteps.map((step) => (
+          {data.processSteps.map((step, idx) => (
             <div
-              key={step.step}
+              key={`${step.step}-${idx}`}
               className="p-6 rounded-2xl bg-neutral-50 border border-neutral-200 flex flex-col text-center items-center hover:border-neutral-300 transition-colors"
             >
               <div className="text-xs font-bold text-rose-600 mb-2 font-mono">{step.step}</div>
