@@ -42,6 +42,7 @@ import {
 } from "@/lib/admin-actions";
 import { checkSessionAction } from "../actions";
 import { clearClientMemoryCache } from "@/lib/db-service";
+import { ConfirmDeleteModal } from "@/components/admin/ConfirmDeleteModal";
 
 export default function AllTransactionsPage() {
   // Data states
@@ -61,6 +62,8 @@ export default function AllTransactionsPage() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastType, setToastType] = useState<"success" | "error">("success");
   const [isMutating, setIsMutating] = useState<boolean>(false);
+  const [pendingDeleteRecord, setPendingDeleteRecord] = useState<IncomeRecord | null>(null);
+  const [isConfirmDeleting, setIsConfirmDeleting] = useState<boolean>(false);
 
   const showToast = (msg: string, type: "success" | "error" = "success") => {
     setToastType(type);
@@ -385,64 +388,66 @@ export default function AllTransactionsPage() {
   };
 
   // Handle Delete (`SEC-3.3-04`: await server persistence & verify res.ok before removing from UI state)
-  const handleDeleteIncome = async (record: IncomeRecord) => {
-    if (isMutating) return;
-    if (confirm(`Delete transaction of ${formatINR(record.amount)} from ${record.clientName}?`)) {
-      const timestamp = getFormattedDateTime();
-      const isoDate = new Date().toISOString();
-      const newLog: IncomeAuditLog = {
-        id: `log_${Date.now()}`,
-        action: "DELETED",
-        description: `Deleted record: ${formatINR(record.amount)} for ${record.clientName} (${record.category})`,
-        timestamp,
-        isoDate,
-      };
+  const handleDeleteIncome = (record: IncomeRecord) => {
+    if (isMutating || isConfirmDeleting) return;
+    setPendingDeleteRecord(record);
+  };
 
-      setIsMutating(true);
-      try {
-        const res = await serverDeleteFinancialRecord(record.id, newLog);
-        if (!res.ok) {
-          if (String(res.error || "").toLowerCase().includes("unauthorized")) {
-            clearSensitiveAdminLocalStorage();
-            clearClientMemoryCache();
-            setIncomeRecords([]);
-            setAuditLogs([]);
-            setViewingDetail(null);
-            window.location.replace("/");
-            return;
-          }
-          showToast(res.error || "Failed to delete transaction from database.", "error");
-          return;
-        }
+  const executeDeleteIncome = async (record: IncomeRecord) => {
+    const timestamp = getFormattedDateTime();
+    const isoDate = new Date().toISOString();
+    const newLog: IncomeAuditLog = {
+      id: `log_${Date.now()}`,
+      action: "DELETED",
+      description: `Deleted record: ${formatINR(record.amount)} for ${record.clientName} (${record.category})`,
+      timestamp,
+      isoDate,
+    };
 
-        const updated = incomeRecords.filter((r) => r.id !== record.id);
-        const updatedLogs = [newLog, ...auditLogs];
-        setIncomeRecords(updated);
-        setAuditLogs(updatedLogs);
-        try {
-          localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
-          localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
-          window.dispatchEvent(new Event("storage"));
-        } catch {}
-
-        if (viewingDetail?.id === record.id) {
-          setViewingDetail(null);
-        }
-        showToast(`Deleted transaction for ${record.clientName}`);
-      } catch (err) {
-        console.error("Error deleting transaction from DB:", err);
-        if (String((err as any)?.message || "").toLowerCase().includes("unauthorized")) {
+    setIsMutating(true);
+    try {
+      const res = await serverDeleteFinancialRecord(record.id, newLog);
+      if (!res.ok) {
+        if (String(res.error || "").toLowerCase().includes("unauthorized")) {
           clearSensitiveAdminLocalStorage();
           clearClientMemoryCache();
           setIncomeRecords([]);
           setAuditLogs([]);
+          setViewingDetail(null);
           window.location.replace("/");
           return;
         }
-        showToast(err instanceof Error ? err.message : "Failed to delete transaction.", "error");
-      } finally {
-        setIsMutating(false);
+        showToast(res.error || "Failed to delete transaction from database.", "error");
+        return;
       }
+
+      const updated = incomeRecords.filter((r) => r.id !== record.id);
+      const updatedLogs = [newLog, ...auditLogs];
+      setIncomeRecords(updated);
+      setAuditLogs(updatedLogs);
+      try {
+        localStorage.setItem(DN_ADMIN_INCOME_KEY, JSON.stringify(updated));
+        localStorage.setItem(DN_ADMIN_LOGS_KEY, JSON.stringify(updatedLogs));
+        window.dispatchEvent(new Event("storage"));
+      } catch {}
+
+      if (viewingDetail?.id === record.id) {
+        setViewingDetail(null);
+      }
+      showToast(`Deleted transaction for ${record.clientName}`);
+    } catch (err) {
+      console.error("Error deleting transaction from DB:", err);
+      if (String((err as any)?.message || "").toLowerCase().includes("unauthorized")) {
+        clearSensitiveAdminLocalStorage();
+        clearClientMemoryCache();
+        setIncomeRecords([]);
+        setAuditLogs([]);
+        window.location.replace("/");
+        return;
+      }
+      showToast(err instanceof Error ? err.message : "Failed to delete transaction.", "error");
+    } finally {
+      setIsMutating(false);
     }
   };
 
@@ -1109,6 +1114,33 @@ export default function AllTransactionsPage() {
           </div>
         </div>
       )}
+
+      <ConfirmDeleteModal
+        open={Boolean(pendingDeleteRecord)}
+        title="Delete Transaction"
+        description={
+          pendingDeleteRecord
+            ? `Delete transaction of ${formatINR(pendingDeleteRecord.amount)} from ${pendingDeleteRecord.clientName}? This action will be recorded in the financial audit log.`
+            : "Delete this transaction?"
+        }
+        confirmLabel="Delete Transaction"
+        isDeleting={isConfirmDeleting}
+        onCancel={() => {
+          if (!isConfirmDeleting) {
+            setPendingDeleteRecord(null);
+          }
+        }}
+        onConfirm={async () => {
+          if (!pendingDeleteRecord || isConfirmDeleting) return;
+          setIsConfirmDeleting(true);
+          try {
+            await executeDeleteIncome(pendingDeleteRecord);
+            setPendingDeleteRecord(null);
+          } finally {
+            setIsConfirmDeleting(false);
+          }
+        }}
+      />
     </div>
   );
 }

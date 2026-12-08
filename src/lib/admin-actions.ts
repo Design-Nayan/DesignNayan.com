@@ -2,11 +2,21 @@
 
 import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
-import { isAuthenticatedAdmin } from "./server-auth";
+import { isAuthenticatedAdmin, getAdmin2FAStatusFromDB } from "./server-auth";
 import {
   MutationResult,
   SignedUploadUrlResult,
   createSignedMediaUploadUrlInDB,
+  getCreatorsFromDB,
+  getProjectsFromDB,
+  getStayRentalsFromDB,
+  getStayHotelsFromDB,
+  getStudioServicesFromDB,
+  getBuildServicesFromDB,
+  getMaterialsFromDB,
+  getTestimonialsFromDB,
+  getPartnerBrandsFromDB,
+  getSiteSettingsFromDB,
   upsertCreatorInDB,
   deleteCreatorFromDB,
   upsertProjectInDB,
@@ -582,6 +592,90 @@ export async function serverDeleteFinancialRecord(id: string, log: IncomeAuditLo
   } catch (err: any) {
     return { ok: false, error: err?.message || "Failed to delete financial transaction." };
   }
+}
+
+// 8B. Consolidated Authenticated Admin Dashboard Bootstrap (replaces 4 serialized Server Actions on initial load & retry)
+export interface AdminBootstrapPayload {
+  creators: Creator[] | null;
+  projects: ProjectItem[] | null;
+  rentals: RentalProperty[] | null;
+  hotels: StayProperty[] | null;
+  studioServices: StudioServiceDetail[] | null;
+  buildServices: BuildServiceDetail[] | null;
+  materials: MaterialCategory[] | null;
+  testimonials: TestimonialItem[] | null;
+  partnerBrands: PartnerBrand[] | null;
+  siteSettings: Awaited<ReturnType<typeof getSiteSettingsFromDB>>;
+  inquiries: Awaited<ReturnType<typeof getInquiriesFromDB>>;
+  finances: { records: IncomeRecord[]; logs: IncomeAuditLog[] } | null;
+  twoFactorStatus: {
+    ok: boolean;
+    enabled?: boolean;
+    recoveryCodesRemaining?: number;
+  } | null;
+  adminEmail: { ok: boolean; email?: string | null } | null;
+}
+
+export async function serverGetAdminBootstrap(): Promise<AdminBootstrapPayload> {
+  await verifyAuth();
+
+  const [
+    creators,
+    projects,
+    rentals,
+    hotels,
+    studioServices,
+    buildServices,
+    materials,
+    testimonials,
+    partnerBrands,
+    siteSettings,
+    inquiries,
+    finances,
+    twoFaRes,
+    emailRes,
+  ] = await Promise.all([
+    getCreatorsFromDB().catch(() => null),
+    getProjectsFromDB().catch(() => null),
+    getStayRentalsFromDB().catch(() => null),
+    getStayHotelsFromDB().catch(() => null),
+    getStudioServicesFromDB().catch(() => null),
+    getBuildServicesFromDB().catch(() => null),
+    getMaterialsFromDB().catch(() => null),
+    getTestimonialsFromDB().catch(() => null),
+    getPartnerBrandsFromDB().catch(() => null),
+    getSiteSettingsFromDB().catch(() => null),
+    getInquiriesFromDB().catch(() => null),
+    getFinancesFromDB().catch(() => null),
+    getAdmin2FAStatusFromDB().catch(() => null),
+    getAdminEmailFromDB().catch(() => null),
+  ]);
+
+  return {
+    creators,
+    projects,
+    rentals,
+    hotels,
+    studioServices,
+    buildServices,
+    materials,
+    testimonials,
+    partnerBrands,
+    siteSettings,
+    inquiries,
+    finances,
+    twoFactorStatus: twoFaRes
+      ? {
+          ok: true,
+          enabled: Boolean(twoFaRes.enabled),
+          recoveryCodesRemaining: Number(twoFaRes.recoveryCodesRemaining ?? 0),
+        }
+      : null,
+    adminEmail:
+      typeof emailRes === "string" && emailRes
+        ? { ok: true, email: emailRes }
+        : { ok: false, email: null },
+  };
 }
 
 // 9. Full Database Backup Restore
